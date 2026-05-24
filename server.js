@@ -1,0 +1,1315 @@
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const os = require('os');
+const { promisify } = require('util');
+const { execFile } = require('child_process');
+
+const execFileAsync = promisify(execFile);
+const PORT = Number(process.env.PORT || 3080);
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'project-manager.sqlite');
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@local';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
+const NPM_URL = (process.env.NPM_URL || 'http://nginx-proxy-manager:81').replace(/\/$/, '');
+const NPM_EMAIL = process.env.NPM_EMAIL || '';
+const NPM_PASSWORD = process.env.NPM_PASSWORD || '';
+const NPM_CONTAINER = process.env.NPM_CONTAINER || '';
+const PROXY_FORWARD_HOST = process.env.PROXY_FORWARD_HOST || '';
+const INFRA_CONTAINERS = new Set(['nginx-proxy-manager', 'project-manager']);
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(data));
+}
+
+function sqlValue(value) {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'number') return String(value);
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+async function sqlite(sql, json = false) {
+  await fs.promises.mkdir(path.dirname(DB_PATH), { recursive: true });
+  const args = json ? ['-json', DB_PATH, sql] : [DB_PATH, sql];
+  const { stdout } = await execFileAsync('sqlite3', args);
+  return json ? JSON.parse(stdout || '[]') : stdout;
+}
+
+async function logActivity(user, action, target = '', detail = '') {
+  await sqlite(`
+    INSERT INTO activity_logs (user_id, user_email, action, target, detail)
+    VALUES (
+      ${sqlValue(user?.id || null)},
+      ${sqlValue(user?.email || 'system')},
+      ${sqlValue(action)},
+      ${sqlValue(target)},
+      ${sqlValue(detail)}
+    );
+  `);
+}
+
+async function listActivityLogs(limit = 18) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 18, 1), 50);
+  return sqlite(`
+    SELECT id, user_email, action, target, detail, created_at
+    FROM activity_logs
+    ORDER BY id DESC
+    LIMIT ${safeLimit};
+  `, true);
+}
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.pbkdf2Sync(password, salt, 120000, 32, 'sha256').toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, hash] = String(stored || '').split(':');
+  if (!salt || !hash) return false;
+  const check = crypto.pbkdf2Sync(password, salt, 120000, 32, 'sha256');
+  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), check);
+}
+
+async function initDb() {
+  await sqlite(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user',
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      expires_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS project_meta (
+      container_name TEXT PRIMARY KEY,
+      label TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS activity_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER,
+      user_email TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      target TEXT NOT NULL DEFAULT '',
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS non_docker_projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name_label TEXT NOT NULL,
+      domains TEXT NOT NULL DEFAULT '',
+      ports TEXT NOT NULL DEFAULT '',
+      source_path TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'unknown',
+      status_code INTEGER,
+      response_ms INTEGER,
+      last_checked_at TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  const existing = await sqlite('SELECT COUNT(*) AS count FROM users;', true);
+  if (!existing[0] || existing[0].count === 0) {
+    await sqlite(`
+      INSERT INTO users (email, name, role, password_hash)
+      VALUES (${sqlValue(ADMIN_EMAIL)}, 'Administrator', 'admin', ${sqlValue(hashPassword(ADMIN_PASSWORD))});
+    `);
+  }
+}
+
+function parseCookies(req) {
+  return Object.fromEntries(
+    String(req.headers.cookie || '')
+      .split(';')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const index = part.indexOf('=');
+        return [part.slice(0, index), decodeURIComponent(part.slice(index + 1))];
+      })
+  );
+}
+
+function setSessionCookie(res, token) {
+  res.setHeader('Set-Cookie', `pm_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`);
+}
+
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', 'pm_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+}
+
+async function currentUser(req) {
+  const token = parseCookies(req).pm_session;
+  if (!token) return null;
+  const rows = await sqlite(`
+    SELECT users.id, users.email, users.name, users.role
+    FROM sessions
+    JOIN users ON users.id = sessions.user_id
+    WHERE sessions.token = ${sqlValue(token)}
+      AND sessions.expires_at > datetime('now')
+    LIMIT 1;
+  `, true);
+  return rows[0] || null;
+}
+
+async function requireAuth(req, res) {
+  const user = await currentUser(req);
+  if (!user) {
+    sendJson(res, 401, { error: 'Login dibutuhkan' });
+    return null;
+  }
+  return user;
+}
+
+async function docker(args) {
+  const { stdout } = await execFileAsync('docker', args);
+  return stdout;
+}
+
+async function dockerCombined(args) {
+  const { stdout, stderr } = await execFileAsync('docker', args);
+  return `${stdout || ''}${stderr || ''}`;
+}
+
+async function listContainers() {
+  const out = await docker(['ps', '-a', '--format', '{{json .}}']);
+  const containers = out
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((c) => !INFRA_CONTAINERS.has(c.Names));
+
+  const inspectRows = containers.length
+    ? JSON.parse(await docker(['inspect', ...containers.map((container) => container.ID)]))
+    : [];
+  const inspectById = new Map(inspectRows.map((row) => [String(row.Id).slice(0, 12), row]));
+
+  return Promise.all(containers.map(async (c) => {
+    const inspect = inspectById.get(c.ID);
+    const networkMode = inspect?.HostConfig?.NetworkMode || '';
+    const labels = inspect?.Config?.Labels || {};
+    const publishedPorts = parseHostPorts(c.Ports);
+    const hostNetworkPorts = networkMode === 'host'
+      ? await hostNetworkListeningPorts(c.Names)
+      : [];
+    return {
+      id: c.ID,
+      name: c.Names,
+      image: c.Image,
+      state: c.State,
+      status: c.Status,
+      ports: c.Ports,
+      networkMode,
+      hostPorts: [...new Set([...publishedPorts, ...hostNetworkPorts])].sort((a, b) => a - b),
+      composeProject: labels['com.docker.compose.project'] || '',
+      composeService: labels['com.docker.compose.service'] || '',
+      composeWorkingDir: labels['com.docker.compose.project.working_dir'] || '',
+      composeConfigFiles: labels['com.docker.compose.project.config_files'] || '',
+      managed: String(c.Labels || '').includes('project-manager.managed=true')
+    };
+  }));
+}
+
+function parseHostPorts(ports) {
+  return Array.from(String(ports || '').matchAll(/(?:0\.0\.0\.0|127\.0\.0\.1|::):(\d+)->/g))
+    .map((match) => Number(match[1]));
+}
+
+async function hostNetworkListeningPorts(containerName) {
+  try {
+    const out = await docker([
+      'exec',
+      containerName,
+      'sh',
+      '-lc',
+      "ss -ltnpH 2>/dev/null | grep 'users:(' || true"
+    ]);
+    return Array.from(out.matchAll(/(?:\d+\.\d+\.\d+\.\d+|\*|\[::\]|::):(\d+)\s/g))
+      .map((match) => Number(match[1]))
+      .filter((port) => Number.isInteger(port) && port > 0);
+  } catch {
+    return [];
+  }
+}
+
+function parseDockerJsonLines(out) {
+  return out
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+async function listImages() {
+  const out = await docker(['images', '--format', '{{json .}}']);
+  return parseDockerJsonLines(out).map((image) => ({
+    repository: image.Repository,
+    tag: image.Tag,
+    id: image.ID,
+    created: image.CreatedSince,
+    size: image.Size
+  }));
+}
+
+async function listNetworks() {
+  const out = await docker(['network', 'ls', '--format', '{{json .}}']);
+  return parseDockerJsonLines(out).map((network) => ({
+    id: network.ID,
+    name: network.Name,
+    driver: network.Driver,
+    scope: network.Scope
+  }));
+}
+
+async function listVolumes() {
+  const out = await docker(['volume', 'ls', '--format', '{{json .}}']);
+  return parseDockerJsonLines(out).map((volume) => ({
+    name: volume.Name,
+    driver: volume.Driver,
+    scope: volume.Scope || ''
+  }));
+}
+
+async function listProxyHosts() {
+  const token = await npmToken();
+  return npmJson('/api/nginx/proxy-hosts', { token });
+}
+
+async function npmJson(endpoint, options = {}) {
+  const token = options.token || await npmToken();
+  const response = await fetch(`${NPM_URL}${endpoint}`, {
+    method: options.method || 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined
+  });
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`NPM API gagal ${response.status}: ${body}`);
+  }
+  return response.json();
+}
+
+function normalizeProxyHost(host) {
+  return {
+    id: host.id,
+    domains: Array.isArray(host.domain_names) ? host.domain_names : [],
+    forwardHost: host.forward_host,
+    forwardPort: host.forward_port,
+    scheme: host.forward_scheme,
+    enabled: Boolean(host.enabled),
+    sslForced: Boolean(host.ssl_forced)
+  };
+}
+
+function isDependencyContainer(project, matches) {
+  if (matches.length) return false;
+  const haystack = `${project.name} ${project.image} ${project.composeService}`.toLowerCase();
+  return /\b(db|database|mysql|mariadb|postgres|postgresql|redis|mongo|mongodb|rabbitmq|queue)\b/.test(haystack) ||
+    /(^|[_-])(db|database|mysql|mariadb|postgres|postgresql|redis|mongo|mongodb)([_-]|$)/.test(haystack);
+}
+
+async function listContainersWithDomains() {
+  const projects = await listContainers();
+  const metaRows = await sqlite('SELECT container_name, label FROM project_meta;', true);
+  const metaByName = new Map(metaRows.map((row) => [row.container_name, row]));
+  let proxyHosts = [];
+  let proxyError = null;
+  try {
+    proxyHosts = (await listProxyHosts()).map(normalizeProxyHost);
+  } catch (error) {
+    proxyError = error.message;
+  }
+
+  const enriched = projects.map((project) => {
+    const matches = proxyHosts.filter((host) =>
+      host.forwardHost === project.name ||
+      project.hostPorts.includes(Number(host.forwardPort))
+    );
+    return {
+      ...project,
+      label: metaByName.get(project.name)?.label || '',
+      displayName: metaByName.get(project.name)?.label || project.name,
+      domains: matches.flatMap((host) => host.domains),
+      proxyHosts: matches,
+      dependency: isDependencyContainer(project, matches)
+    };
+  });
+
+  return { projects: enriched, proxyError };
+}
+
+function domainList(input) {
+  return String(input || '')
+    .split(/[\s,]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function portList(input) {
+  return String(input || '')
+    .split(/[\s,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .filter((item) => /^\d{1,5}$/.test(item) && Number(item) > 0 && Number(item) <= 65535);
+}
+
+function healthTarget(project) {
+  const domains = domainList(project.domains);
+  if (domains.length) {
+    const domain = domains[0];
+    return domain.startsWith('http://') || domain.startsWith('https://') ? domain : `https://${domain}`;
+  }
+  const ports = portList(project.ports);
+  if (ports.length) return `http://127.0.0.1:${ports[0]}`;
+  return '';
+}
+
+async function listNonDockerProjects() {
+  return sqlite(`
+    SELECT id, name_label AS nameLabel, domains, ports, source_path AS sourcePath,
+      status, status_code AS statusCode, response_ms AS responseMs,
+      last_checked_at AS lastCheckedAt, last_error AS lastError,
+      created_at AS createdAt, updated_at AS updatedAt
+    FROM non_docker_projects
+    ORDER BY name_label COLLATE NOCASE;
+  `, true);
+}
+
+async function checkNonDockerProject(project) {
+  const target = healthTarget(project);
+  if (!target) {
+    await sqlite(`
+      UPDATE non_docker_projects
+      SET status = 'unknown',
+          status_code = NULL,
+          response_ms = NULL,
+          last_checked_at = CURRENT_TIMESTAMP,
+          last_error = 'No domain or port configured',
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${project.id};
+    `);
+    return;
+  }
+
+  try {
+    const { stdout } = await execFileAsync('curl', [
+      '-k',
+      '-L',
+      '-I',
+      '-sS',
+      '--max-time',
+      '10',
+      '-o',
+      '/dev/null',
+      '-w',
+      '%{http_code} %{time_total}',
+      target
+    ], { timeout: 12000 });
+    const [codeText, timeText] = String(stdout || '').trim().split(/\s+/);
+    const statusCode = Number(codeText || 0);
+    const responseMs = Math.round(Number(timeText || 0) * 1000);
+    const status = statusCode >= 200 && statusCode < 500 ? 'online' : 'offline';
+    await sqlite(`
+      UPDATE non_docker_projects
+      SET status = ${sqlValue(status)},
+          status_code = ${sqlValue(statusCode || null)},
+          response_ms = ${sqlValue(responseMs || null)},
+          last_checked_at = CURRENT_TIMESTAMP,
+          last_error = '',
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${project.id};
+    `);
+  } catch (error) {
+    await sqlite(`
+      UPDATE non_docker_projects
+      SET status = 'offline',
+          status_code = NULL,
+          response_ms = NULL,
+          last_checked_at = CURRENT_TIMESTAMP,
+          last_error = ${sqlValue(error.message)},
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${project.id};
+    `);
+  }
+}
+
+async function checkNonDockerProjects() {
+  const projects = await sqlite('SELECT id, domains, ports FROM non_docker_projects;', true);
+  for (const project of projects) {
+    await checkNonDockerProject(project);
+  }
+}
+
+async function createNonDockerProject(body) {
+  const nameLabel = String(body.nameLabel || body.label || '').trim();
+  const domains = domainList(body.domains).join('\n');
+  const ports = portList(body.ports).join('\n');
+  const sourcePath = String(body.sourcePath || '').trim();
+  if (!nameLabel) throw new Error('Name label wajib diisi');
+  await sqlite(`
+    INSERT INTO non_docker_projects (name_label, domains, ports, source_path)
+    VALUES (${sqlValue(nameLabel)}, ${sqlValue(domains)}, ${sqlValue(ports)}, ${sqlValue(sourcePath)});
+  `);
+  const rows = await sqlite('SELECT id FROM non_docker_projects ORDER BY id DESC LIMIT 1;', true);
+  const project = (await sqlite(`SELECT id, domains, ports FROM non_docker_projects WHERE id = ${rows[0].id};`, true))[0];
+  await checkNonDockerProject(project);
+  return { id: rows[0].id };
+}
+
+async function updateNonDockerProject(id, body) {
+  const nameLabel = String(body.nameLabel || body.label || '').trim();
+  const domains = domainList(body.domains).join('\n');
+  const ports = portList(body.ports).join('\n');
+  const sourcePath = String(body.sourcePath || '').trim();
+  if (!Number.isInteger(id) || id <= 0) throw new Error('Non-Docker project id tidak valid');
+  if (!nameLabel) throw new Error('Name label wajib diisi');
+  await sqlite(`
+    UPDATE non_docker_projects
+    SET name_label = ${sqlValue(nameLabel)},
+        domains = ${sqlValue(domains)},
+        ports = ${sqlValue(ports)},
+        source_path = ${sqlValue(sourcePath)},
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ${id};
+  `);
+  const project = (await sqlite(`SELECT id, domains, ports FROM non_docker_projects WHERE id = ${id};`, true))[0];
+  if (!project) throw new Error('Non-Docker project tidak ditemukan');
+  await checkNonDockerProject(project);
+}
+
+function sameDomainSet(a, b) {
+  const left = [...new Set(a)].sort().join(',');
+  const right = [...new Set(b)].sort().join(',');
+  return left === right;
+}
+
+function inferForwardHost(proxyHosts) {
+  if (PROXY_FORWARD_HOST) return PROXY_FORWARD_HOST;
+  const counts = new Map();
+  for (const host of proxyHosts) {
+    const key = host.forwardHost;
+    if (!key || key === 'host.docker.internal') continue;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 'host.docker.internal';
+}
+
+async function ensureLetsEncryptCertificate(token, domains) {
+  const certificates = await npmJson('/api/nginx/certificates', { token });
+  const existing = certificates.find((certificate) => sameDomainSet(certificate.domain_names || [], domains));
+  if (existing) return existing;
+  return npmJson('/api/nginx/certificates', {
+    token,
+    method: 'POST',
+    body: {
+      provider: 'letsencrypt',
+      nice_name: domains.join(', '),
+      domain_names: domains,
+      meta: {
+        dns_challenge: false,
+        key_type: 'ecdsa'
+      }
+    }
+  });
+}
+
+async function assignProjectDomains(projectId, domains) {
+  if (!domains.length) throw new Error('Minimal satu domain wajib diisi');
+  await connectNpmToNetwork();
+  const token = await npmToken();
+  const [projects, proxyHostsRaw] = await Promise.all([listContainers(), listProxyHosts()]);
+  const proxyHosts = proxyHostsRaw.map(normalizeProxyHost);
+  const project = projects.find((item) => item.id === projectId || item.name === projectId);
+  if (!project) throw new Error('Project tidak ditemukan');
+  const matches = proxyHosts.filter((host) =>
+    host.forwardHost === project.name ||
+    project.hostPorts.includes(Number(host.forwardPort))
+  );
+  const selectedHost = matches[0];
+  const certificate = await ensureLetsEncryptCertificate(token, domains);
+  const payload = {
+    domain_names: domains,
+    forward_scheme: selectedHost?.scheme || 'http',
+    forward_host: selectedHost?.forwardHost || inferForwardHost(proxyHosts),
+    forward_port: Number(selectedHost?.forwardPort || project.hostPorts[0]),
+    access_list_id: 0,
+    certificate_id: certificate.id,
+    ssl_forced: true,
+    caching_enabled: false,
+    block_exploits: true,
+    allow_websocket_upgrade: true,
+    http2_support: true,
+    hsts_enabled: true,
+    hsts_subdomains: false,
+    trust_forwarded_proto: false,
+    advanced_config: '',
+    enabled: true,
+    locations: []
+  };
+  if (!payload.forward_port) {
+    throw new Error('Project belum punya host port, tidak bisa dibuat proxy host');
+  }
+
+  const proxyHost = selectedHost
+    ? await npmJson(`/api/nginx/proxy-hosts/${selectedHost.id}`, { token, method: 'PUT', body: payload })
+    : await npmJson('/api/nginx/proxy-hosts', { token, method: 'POST', body: payload });
+
+  return { project, proxyHost, certificate };
+}
+
+async function upsertProjectLabel(projectId, label) {
+  const projects = await listContainers();
+  const project = projects.find((item) => item.id === projectId || item.name === projectId);
+  if (!project) throw new Error('Project tidak ditemukan');
+  await sqlite(`
+    INSERT INTO project_meta (container_name, label, updated_at)
+    VALUES (${sqlValue(project.name)}, ${sqlValue(label)}, CURRENT_TIMESTAMP)
+    ON CONFLICT(container_name) DO UPDATE SET
+      label = excluded.label,
+      updated_at = CURRENT_TIMESTAMP;
+  `);
+  return { ...project, label, displayName: label || project.name };
+}
+
+function safeSourcePath(sourcePath) {
+  const resolved = path.resolve(sourcePath || '');
+  const blocked = new Set(['/', '/root', '/home', '/tmp', '/var', '/usr', '/etc', '/opt']);
+  if (!resolved || blocked.has(resolved)) return null;
+  if (resolved === __dirname || resolved.startsWith(`${__dirname}${path.sep}`)) return null;
+  if (resolved.startsWith('/root/')) {
+    return { hostPath: resolved, containerPath: resolved.replace(/^\/root/, '/host-root') };
+  }
+  if (resolved.startsWith('/home/')) {
+    return { hostPath: resolved, containerPath: resolved.replace(/^\/home/, '/host-home') };
+  }
+  if (resolved.startsWith('/opt/')) {
+    return { hostPath: resolved, containerPath: resolved.replace(/^\/opt/, '/host-opt') };
+  }
+  return null;
+}
+
+async function deleteProject(projectId, deleteSource) {
+  const projects = await listContainers();
+  const project = projects.find((item) => item.id === projectId || item.name === projectId);
+  if (!project) throw new Error('Project tidak ditemukan');
+
+  await docker(['rm', '-f', project.id]);
+
+  await sqlite(`DELETE FROM project_meta WHERE container_name = ${sqlValue(project.name)};`);
+
+  let deletedSource = null;
+  if (deleteSource) {
+    const sourcePath = safeSourcePath(project.composeWorkingDir);
+    if (!sourcePath) throw new Error('Source path tidak aman atau tidak tersedia, container sudah dihapus tapi files tidak dihapus');
+    await fs.promises.rm(sourcePath.containerPath, { recursive: true, force: true });
+    deletedSource = sourcePath.hostPath;
+  }
+
+  return { project, deletedSource };
+}
+
+async function getProject(projectId) {
+  const projects = await listContainers();
+  const project = projects.find((item) => item.id === projectId || item.name === projectId);
+  if (!project) throw new Error('Project tidak ditemukan');
+  return project;
+}
+
+function safeHostFile(filePath) {
+  const resolved = path.resolve(filePath || '');
+  if (!resolved.startsWith('/root/') && !resolved.startsWith('/home/') && !resolved.startsWith('/opt/')) return null;
+  if (resolved.includes('\0')) return null;
+  return resolved;
+}
+
+function firstComposeFile(project) {
+  const file = String(project.composeConfigFiles || '').split(',').map((item) => item.trim()).filter(Boolean)[0];
+  return safeHostFile(file);
+}
+
+async function inspectProject(projectId) {
+  const project = await getProject(projectId);
+  const rows = JSON.parse(await docker(['inspect', project.id]));
+  return { project, inspect: rows[0] || null };
+}
+
+async function statsProject(projectId) {
+  const project = await getProject(projectId);
+  const out = await docker(['stats', '--no-stream', '--format', '{{json .}}', project.id]);
+  return { project, stats: JSON.parse(out || '{}') };
+}
+
+async function execProject(projectId, command) {
+  const project = await getProject(projectId);
+  if (!String(command || '').trim()) throw new Error('Command wajib diisi');
+  const { stdout, stderr } = await execFileAsync(
+    'docker',
+    ['exec', project.id, 'sh', '-lc', String(command)],
+    { timeout: 60000, maxBuffer: 5 * 1024 * 1024 }
+  );
+  return { project, output: `${stdout || ''}${stderr || ''}` };
+}
+
+async function readComposeProject(projectId) {
+  const project = await getProject(projectId);
+  const file = firstComposeFile(project);
+  if (!file) throw new Error('Compose file tidak tersedia untuk project ini');
+  const content = await fs.promises.readFile(file, 'utf8');
+  return { project, file, content };
+}
+
+async function saveComposeProject(projectId, content, deploy) {
+  const project = await getProject(projectId);
+  const file = firstComposeFile(project);
+  if (!file) throw new Error('Compose file tidak tersedia untuk project ini');
+  await fs.promises.writeFile(file, String(content || ''), 'utf8');
+  let deployOutput = '';
+  if (deploy) {
+    const args = ['compose', '-f', file];
+    if (project.composeWorkingDir) args.push('--project-directory', project.composeWorkingDir);
+    args.push('up', '-d', project.composeService || project.name);
+    deployOutput = await dockerCombined(args);
+  }
+  return { project, file, deployOutput };
+}
+
+function parseMemInfo(content) {
+  const values = Object.fromEntries(
+    content
+      .split('\n')
+      .map((line) => line.match(/^(\w+):\s+(\d+)/))
+      .filter(Boolean)
+      .map((match) => [match[1], Number(match[2]) * 1024])
+  );
+  const total = values.MemTotal || 0;
+  const available = values.MemAvailable || values.MemFree || 0;
+  const used = Math.max(total - available, 0);
+  return {
+    total,
+    available,
+    used,
+    usedPercent: total ? Math.round((used / total) * 100) : 0
+  };
+}
+
+function parseDfLine(out) {
+  const line = out.trim().split('\n').filter(Boolean).at(-1);
+  if (!line) return null;
+  const parts = line.trim().split(/\s+/);
+  const usedPercent = Number(String(parts[4] || '').replace('%', '')) || 0;
+  return {
+    filesystem: parts[0] || '',
+    size: Number(parts[1] || 0) * 1024,
+    used: Number(parts[2] || 0) * 1024,
+    available: Number(parts[3] || 0) * 1024,
+    usedPercent,
+    mount: parts[5] || ''
+  };
+}
+
+async function dockerSystemDf() {
+  try {
+    const out = await docker(['system', 'df', '--format', '{{json .}}']);
+    return Object.fromEntries(
+      parseDockerJsonLines(out).map((row) => [
+        String(row.Type || '').toLowerCase().replace(/\s+/g, '_'),
+        {
+          total: row.TotalCount,
+          active: row.Active,
+          size: row.Size,
+          reclaimable: row.Reclaimable
+        }
+      ])
+    );
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
+async function systemHealth(visibleProjects) {
+  const cores = os.cpus().length;
+  const loadAverage = os.loadavg().map((value) => Number(value.toFixed(2)));
+  const loadPercent = cores ? Math.min(100, Math.round((loadAverage[0] / cores) * 100)) : 0;
+  const [memInfo, dfOut, dockerDf] = await Promise.all([
+    fs.promises.readFile('/proc/meminfo', 'utf8').then(parseMemInfo),
+    execFileAsync('df', ['-Pk', fs.existsSync('/host-root') ? '/host-root' : '/'])
+      .then(({ stdout }) => stdout),
+    dockerSystemDf()
+  ]);
+  const disk = parseDfLine(dfOut);
+  const running = visibleProjects.filter((project) => project.state === 'running').length;
+  return {
+    cpu: {
+      percent: loadPercent,
+      cores,
+      loadAverage,
+      mode: 'load-average'
+    },
+    memory: memInfo,
+    disk,
+    docker: {
+      containers: {
+        total: visibleProjects.length,
+        running,
+        stopped: visibleProjects.length - running
+      },
+      images: dockerDf.images || null,
+      volumes: dockerDf.local_volumes || null,
+      buildCache: dockerDf.build_cache || null,
+      error: dockerDf.error || null
+    }
+  };
+}
+
+async function dashboardStats() {
+  const [projectResult, images, networks, volumes] = await Promise.all([
+    listContainersWithDomains(),
+    listImages(),
+    listNetworks(),
+    listVolumes()
+  ]);
+  const { projects, proxyError } = projectResult;
+  const visibleProjects = projects.filter((project) => !project.dependency);
+  const running = visibleProjects.filter((project) => project.state === 'running').length;
+  const proxyHosts = visibleProjects.flatMap((project) => project.proxyHosts || []);
+  const [health, activityLogs] = await Promise.all([
+    systemHealth(visibleProjects),
+    listActivityLogs()
+  ]);
+  return {
+    counts: {
+      projects: visibleProjects.length,
+      running,
+      stopped: visibleProjects.length - running,
+      images: images.length,
+      networks: networks.length,
+      volumes: volumes.length,
+      proxyHosts: proxyHosts.length
+    },
+    systemHealth: health,
+    activityLogs,
+    proxyError
+  };
+}
+
+async function ensureNetwork() {
+  try {
+    await docker(['network', 'inspect', 'pm_public']);
+  } catch {
+    await docker(['network', 'create', 'pm_public']);
+  }
+}
+
+async function connectNpmToNetwork() {
+  const out = await docker(['ps', '--format', '{{json .}}']);
+  const containers = out.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const candidates = containers.filter((c) =>
+    (NPM_CONTAINER && c.Names === NPM_CONTAINER) ||
+    String(c.Image || '').includes('nginx-proxy-manager')
+  );
+
+  for (const container of candidates) {
+    try {
+      await docker(['network', 'connect', 'pm_public', container.Names]);
+    } catch (error) {
+      if (!String(error.stderr || error.message).includes('already exists')) throw error;
+    }
+  }
+}
+
+async function npmToken() {
+  if (!NPM_EMAIL || !NPM_PASSWORD) {
+    throw new Error('NPM_EMAIL/NPM_PASSWORD belum diset');
+  }
+
+  const response = await fetch(`${NPM_URL}/api/tokens`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identity: NPM_EMAIL, secret: NPM_PASSWORD })
+  });
+
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 401) {
+      throw new Error('Login NPM gagal: cek NPM_EMAIL dan NPM_PASSWORD di .env');
+    }
+    throw new Error(`Login NPM gagal: HTTP ${response.status}`);
+  }
+
+  const data = await response.json();
+  if (!data.token) throw new Error('Token NPM tidak ditemukan');
+  return data.token;
+}
+
+async function createProxyHost(domain, forwardHost, forwardPort) {
+  return createSslProxyHost([domain], forwardHost, forwardPort);
+}
+
+async function createSslProxyHost(domains, forwardHost, forwardPort) {
+  const cleanDomains = Array.isArray(domains) ? domains : domainList(domains);
+  if (!cleanDomains.length) throw new Error('Minimal satu domain wajib diisi');
+  if (!String(forwardHost || '').trim()) throw new Error('Forward Hostname / IP wajib diisi');
+  if (!Number(forwardPort)) throw new Error('Forward port wajib diisi');
+  await connectNpmToNetwork();
+  const token = await npmToken();
+  const certificate = await ensureLetsEncryptCertificate(token, cleanDomains);
+  const payload = {
+    domain_names: cleanDomains,
+    forward_scheme: 'http',
+    forward_host: String(forwardHost).trim(),
+    forward_port: Number(forwardPort),
+    access_list_id: 0,
+    certificate_id: certificate.id,
+    ssl_forced: true,
+    caching_enabled: false,
+    block_exploits: true,
+    allow_websocket_upgrade: true,
+    http2_support: true,
+    hsts_enabled: true,
+    hsts_subdomains: false,
+    trust_forwarded_proto: false,
+    advanced_config: '',
+    enabled: true,
+    locations: []
+  };
+  const proxyHost = await npmJson('/api/nginx/proxy-hosts', { token, method: 'POST', body: payload });
+  return { proxyHost, certificate };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (chunk) => {
+      data += chunk;
+      if (data.length > 1e6) reject(new Error('Payload terlalu besar'));
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try {
+        resolve(JSON.parse(data));
+      } catch {
+        reject(new Error('JSON tidak valid'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function serveStatic(req, res) {
+  const pathname = decodeURIComponent(new URL(req.url, `http://${req.headers.host}`).pathname);
+  const root = path.join(__dirname, 'public');
+  const filePath = path.join(root, pathname === '/' ? 'index.html' : pathname);
+  if (!filePath.startsWith(root)) {
+    sendJson(res, 403, { error: 'Forbidden' });
+    return;
+  }
+
+  fs.readFile(filePath, (err, content) => {
+    if (err) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
+
+    const ext = path.extname(filePath);
+    const types = {
+      '.css': 'text/css; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.html': 'text/html; charset=utf-8'
+    };
+    const type = types[ext] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type });
+    res.end(content);
+  });
+}
+
+async function handleApi(req, res, pathname) {
+  if (req.method === 'POST' && pathname === '/api/auth/login') {
+    const body = await readBody(req);
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    const rows = await sqlite(`SELECT * FROM users WHERE email = ${sqlValue(email)} LIMIT 1;`, true);
+    const user = rows[0];
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      return sendJson(res, 401, { error: 'Email atau password salah' });
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    await sqlite(`
+      INSERT INTO sessions (token, user_id, expires_at)
+      VALUES (${sqlValue(token)}, ${user.id}, datetime('now', '+7 days'));
+    `);
+    setSessionCookie(res, token);
+    await logActivity(user, 'auth.login', user.email, 'Login sukses');
+    return sendJson(res, 200, { user: { id: user.id, email: user.email, name: user.name, role: user.role } });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/auth/logout') {
+    const user = await currentUser(req);
+    const token = parseCookies(req).pm_session;
+    if (token) await sqlite(`DELETE FROM sessions WHERE token = ${sqlValue(token)};`);
+    clearSessionCookie(res);
+    if (user) await logActivity(user, 'auth.logout', user.email, 'Logout');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/auth/me') {
+    const user = await currentUser(req);
+    return sendJson(res, 200, { user });
+  }
+
+  const user = await requireAuth(req, res);
+  if (!user) return;
+
+  if (req.method === 'GET' && pathname === '/api/dashboard') {
+    return sendJson(res, 200, await dashboardStats());
+  }
+
+  if (req.method === 'GET' && pathname === '/api/proxy-hosts') {
+    return sendJson(res, 200, { proxyHosts: await listProxyHosts() });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/proxy-hosts') {
+    const body = await readBody(req);
+    const domains = domainList(body.domain);
+    const result = await createSslProxyHost(domains, body.forwardHost, body.forwardPort);
+    await logActivity(user, 'proxy.create', domains.join(', '), `${body.forwardHost}:${body.forwardPort}`);
+    return sendJson(res, 201, { ok: true, ...result });
+  }
+
+  if (req.method === 'DELETE' && pathname.startsWith('/api/proxy-hosts/')) {
+    const id = Number(pathname.split('/')[3]);
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Proxy host id tidak valid' });
+    await npmJson(`/api/nginx/proxy-hosts/${id}`, { method: 'DELETE' });
+    await logActivity(user, 'proxy.delete', `proxy-host:${id}`, 'Delete proxy host');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/images') {
+    return sendJson(res, 200, { images: await listImages() });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/images/pull') {
+    const body = await readBody(req);
+    const image = String(body.image || '').trim();
+    if (!image) return sendJson(res, 400, { error: 'image wajib diisi' });
+    await docker(['pull', image]);
+    await logActivity(user, 'image.pull', image, 'Pull Docker image');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/images/delete') {
+    const body = await readBody(req);
+    const image = String(body.image || '').trim();
+    if (!image) return sendJson(res, 400, { error: 'image wajib diisi' });
+    await docker(['rmi', image]);
+    await logActivity(user, 'image.delete', image, 'Delete Docker image');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/networks') {
+    const projectResult = await listContainersWithDomains();
+    return sendJson(res, 200, { networks: await listNetworks(), projects: projectResult.projects });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/networks/connect') {
+    const body = await readBody(req);
+    const network = String(body.network || '').trim();
+    const container = String(body.container || '').trim();
+    if (!network || !container) return sendJson(res, 400, { error: 'network dan container wajib diisi' });
+    await docker(['network', 'connect', network, container]);
+    await logActivity(user, 'network.connect', container, network);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/networks/disconnect') {
+    const body = await readBody(req);
+    const network = String(body.network || '').trim();
+    const container = String(body.container || '').trim();
+    if (!network || !container) return sendJson(res, 400, { error: 'network dan container wajib diisi' });
+    await docker(['network', 'disconnect', network, container]);
+    await logActivity(user, 'network.disconnect', container, network);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/volumes') {
+    return sendJson(res, 200, { volumes: await listVolumes() });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/volumes/delete') {
+    const body = await readBody(req);
+    const volume = String(body.volume || '').trim();
+    if (!volume) return sendJson(res, 400, { error: 'volume wajib diisi' });
+    await docker(['volume', 'rm', volume]);
+    await logActivity(user, 'volume.delete', volume, 'Delete Docker volume');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/settings') {
+    return sendJson(res, 200, {
+      settings: {
+        port: PORT,
+        dbPath: DB_PATH,
+        npmUrl: NPM_URL,
+        npmEmail: NPM_EMAIL,
+        npmContainer: NPM_CONTAINER || 'auto-detect',
+        adminEmail: ADMIN_EMAIL,
+        defaultNetwork: 'pm_public'
+      }
+    });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/users') {
+    if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin only' });
+    const users = await sqlite('SELECT id, email, name, role, created_at FROM users ORDER BY id;', true);
+    return sendJson(res, 200, { users });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/users') {
+    if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin only' });
+    const body = await readBody(req);
+    const email = String(body.email || '').trim().toLowerCase();
+    const name = String(body.name || '').trim();
+    const role = String(body.role || 'user') === 'admin' ? 'admin' : 'user';
+    const password = String(body.password || '');
+    if (!email || !name || password.length < 6) {
+      return sendJson(res, 400, { error: 'email, name, dan password minimal 6 karakter wajib diisi' });
+    }
+    await sqlite(`
+      INSERT INTO users (email, name, role, password_hash)
+      VALUES (${sqlValue(email)}, ${sqlValue(name)}, ${sqlValue(role)}, ${sqlValue(hashPassword(password))});
+    `);
+    await logActivity(user, 'user.create', email, `role=${role}`);
+    return sendJson(res, 201, { ok: true });
+  }
+
+  if (req.method === 'PUT' && pathname.startsWith('/api/users/')) {
+    if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin only' });
+    const id = Number(pathname.split('/')[3]);
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'User id tidak valid' });
+    const body = await readBody(req);
+    const email = String(body.email || '').trim().toLowerCase();
+    const name = String(body.name || '').trim();
+    const role = String(body.role || 'user') === 'admin' ? 'admin' : 'user';
+    const password = String(body.password || '');
+    if (!email || !name) return sendJson(res, 400, { error: 'email dan name wajib diisi' });
+    if (password && password.length < 6) return sendJson(res, 400, { error: 'password minimal 6 karakter' });
+
+    const passwordSql = password ? `, password_hash = ${sqlValue(hashPassword(password))}` : '';
+    await sqlite(`
+      UPDATE users
+      SET email = ${sqlValue(email)},
+          name = ${sqlValue(name)},
+          role = ${sqlValue(role)}
+          ${passwordSql}
+      WHERE id = ${id};
+    `);
+    await logActivity(user, 'user.update', email, `id=${id}, role=${role}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'DELETE' && pathname.startsWith('/api/users/')) {
+    if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin only' });
+    const id = Number(pathname.split('/')[3]);
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'User id tidak valid' });
+    if (id === user.id) return sendJson(res, 400, { error: 'Tidak bisa hapus user sendiri' });
+    const deleted = await sqlite(`SELECT email FROM users WHERE id = ${id} LIMIT 1;`, true);
+    await sqlite(`DELETE FROM sessions WHERE user_id = ${id};`);
+    await sqlite(`DELETE FROM users WHERE id = ${id};`);
+    await logActivity(user, 'user.delete', deleted[0]?.email || `user:${id}`, `id=${id}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/projects') {
+    return sendJson(res, 200, await listContainersWithDomains());
+  }
+
+  if (req.method === 'GET' && pathname === '/api/non-docker-projects') {
+    return sendJson(res, 200, { projects: await listNonDockerProjects() });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/non-docker-projects') {
+    const body = await readBody(req);
+    const result = await createNonDockerProject(body);
+    await logActivity(user, 'non-docker.create', body.nameLabel || body.label || '', 'Manual project created');
+    return sendJson(res, 201, { ok: true, ...result });
+  }
+
+  if (req.method === 'PUT' && pathname.startsWith('/api/non-docker-projects/')) {
+    const id = Number(pathname.split('/')[3]);
+    const body = await readBody(req);
+    await updateNonDockerProject(id, body);
+    await logActivity(user, 'non-docker.update', body.nameLabel || body.label || `non-docker:${id}`, `id=${id}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'DELETE' && pathname.startsWith('/api/non-docker-projects/')) {
+    const id = Number(pathname.split('/')[3]);
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Non-Docker project id tidak valid' });
+    const rows = await sqlite(`SELECT name_label FROM non_docker_projects WHERE id = ${id} LIMIT 1;`, true);
+    await sqlite(`DELETE FROM non_docker_projects WHERE id = ${id};`);
+    await logActivity(user, 'non-docker.delete', rows[0]?.name_label || `non-docker:${id}`, `id=${id}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/logs')) {
+    const parts = pathname.split('/');
+    const id = parts[3];
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const tail = String(Math.min(Number(url.searchParams.get('tail') || 200), 1000));
+    const logs = await dockerCombined(['logs', '--tail', tail, id]);
+    return sendJson(res, 200, { logs });
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.endsWith('/domains')) {
+    const id = pathname.split('/')[3];
+    const body = await readBody(req);
+    const domains = domainList(body.domains);
+    if (!domains.length) return sendJson(res, 400, { error: 'Minimal satu domain wajib diisi' });
+    const result = await assignProjectDomains(id, domains);
+    await logActivity(user, 'project.domains', result.project.name, domains.join(', '));
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  if (req.method === 'PUT' && pathname.startsWith('/api/projects/') && pathname.endsWith('/meta')) {
+    const id = pathname.split('/')[3];
+    const body = await readBody(req);
+    const label = String(body.label || '').trim();
+    const domains = domainList(body.domains);
+    const domainsChanged = body.domainsChanged === true || body.domainsChanged === 'true';
+    const project = await upsertProjectLabel(id, label);
+    let proxyResult = null;
+    if (domainsChanged && domains.length) {
+      proxyResult = await assignProjectDomains(id, domains);
+    }
+    await logActivity(
+      user,
+      domainsChanged ? 'project.update' : 'project.label',
+      project.name,
+      domainsChanged ? `label=${label || '-'}, domains=${domains.join(', ')}` : `label=${label || '-'}`
+    );
+    return sendJson(res, 200, { ok: true, project, proxyResult });
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.endsWith('/delete')) {
+    const id = pathname.split('/')[3];
+    const body = await readBody(req);
+    const result = await deleteProject(id, Boolean(body.deleteSource));
+    await logActivity(
+      user,
+      'project.delete',
+      result.project.name,
+      result.deletedSource ? `container removed, source deleted: ${result.deletedSource}` : 'container removed'
+    );
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/inspect')) {
+    const id = pathname.split('/')[3];
+    return sendJson(res, 200, await inspectProject(id));
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/stats')) {
+    const id = pathname.split('/')[3];
+    return sendJson(res, 200, await statsProject(id));
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.endsWith('/exec')) {
+    const id = pathname.split('/')[3];
+    const body = await readBody(req);
+    return sendJson(res, 200, await execProject(id, body.command));
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/compose')) {
+    const id = pathname.split('/')[3];
+    return sendJson(res, 200, await readComposeProject(id));
+  }
+
+  if (req.method === 'PUT' && pathname.startsWith('/api/projects/') && pathname.endsWith('/compose')) {
+    const id = pathname.split('/')[3];
+    const body = await readBody(req);
+    return sendJson(res, 200, { ok: true, ...await saveComposeProject(id, body.content, Boolean(body.deploy)) });
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.split('/').length === 5) {
+    const parts = pathname.split('/');
+    const id = parts[3];
+    const action = parts[4];
+    if (!['start', 'stop', 'restart'].includes(action)) {
+      return sendJson(res, 400, { error: 'Action tidak valid' });
+    }
+    await docker([action, id]);
+    await logActivity(user, `project.${action}`, id, `Docker ${action}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/projects') {
+    const body = await readBody(req);
+    const name = String(body.name || '').trim();
+    const image = String(body.image || '').trim();
+    const hostPort = String(body.hostPort || '').trim();
+    const containerPort = String(body.containerPort || '').trim();
+    const domain = String(body.domain || '').trim();
+
+    if (!name || !image || !hostPort || !containerPort) {
+      return sendJson(res, 400, { error: 'name, image, hostPort, containerPort wajib diisi' });
+    }
+
+    await ensureNetwork();
+    await docker([
+      'run',
+      '-d',
+      '--name',
+      name,
+      '--network',
+      'pm_public',
+      '--label',
+      'project-manager.managed=true',
+      '-p',
+      `${hostPort}:${containerPort}`,
+      image
+    ]);
+
+    let proxy = null;
+    if (domain) proxy = await createProxyHost(domain, name, containerPort);
+    await logActivity(user, 'project.create', name, domain ? `image=${image}, domain=${domain}` : `image=${image}`);
+    return sendJson(res, 201, { ok: true, proxy });
+  }
+
+  return sendJson(res, 404, { error: 'Not found' });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const pathname = new URL(req.url, `http://${req.headers.host}`).pathname;
+    if (pathname.startsWith('/api/')) return await handleApi(req, res, pathname);
+    serveStatic(req, res);
+  } catch (error) {
+    sendJson(res, 500, { error: error.message });
+  }
+});
+
+initDb().then(() => {
+  checkNonDockerProjects().catch((error) => console.error('Non-Docker status check failed:', error.message));
+  setInterval(() => {
+    checkNonDockerProjects().catch((error) => console.error('Non-Docker status check failed:', error.message));
+  }, 60000);
+  server.listen(PORT, () => {
+    console.log(`Project Manager running on :${PORT}`);
+  });
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

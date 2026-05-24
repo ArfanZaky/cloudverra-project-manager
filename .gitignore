@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+/data/
+/npm-data/
+/npm-letsencrypt/
+node_modules/
+*.log
+.DS_Store

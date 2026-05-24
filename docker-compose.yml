@@ -1,0 +1,37 @@
+services:
+  project-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: project-manager
+    working_dir: /app
+    volumes:
+      - ./:/app
+      - ./data:/data
+      - /root:/host-root
+      - /home:/host-home
+      - /opt:/host-opt
+      - /root:/root
+      - /home:/home
+      - /opt:/opt
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "3080:3080"
+    environment:
+      - PORT=3080
+      - NPM_URL=http://host.docker.internal:81
+      - NPM_EMAIL=${NPM_EMAIL}
+      - NPM_PASSWORD=${NPM_PASSWORD}
+      - ADMIN_EMAIL=${ADMIN_EMAIL}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      - DB_PATH=/data/project-manager.sqlite
+      - NPM_CONTAINER=${NPM_CONTAINER}
+      - PROXY_FORWARD_HOST=${PROXY_FORWARD_HOST}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - pm_public
+
+networks:
+  pm_public:
+    name: pm_public

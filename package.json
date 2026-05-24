@@ -1,0 +1,10 @@
+{
+  "name": "docker-project-manager",
+  "version": "1.0.0",
+  "description": "Docker project manager with Nginx Proxy Manager integration",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "MIT"
+}
