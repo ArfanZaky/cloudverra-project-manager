@@ -144,6 +144,14 @@
           <button class="tab" data-tab="images">Docker Images</button>
           <button class="tab" data-tab="networks">Networks</button>
           <button class="tab" data-tab="volumes">Volumes</button>
+          <div class="menu-group">Codex / AI</div>
+          <button class="tab" data-tab="codexAccount">Account</button>
+          <button class="tab" data-tab="codexChat">Chat</button>
+          <button class="tab" data-tab="codexSettings">Settings</button>
+          <button class="tab" data-tab="codexApi">API</button>
+          <button class="tab" data-tab="codexApiLogs">API Logs</button>
+          <button class="tab" data-tab="codexSystemLogs">System Logs</button>
+          <button class="tab" data-tab="codexAbout">About</button>
           <div class="menu-group">Administrator</div>
           <button class="tab" data-tab="users">Users</button>
           <button class="tab" data-tab="logs">Logs</button>
@@ -190,9 +198,11 @@
           <button class="project-subtab" data-project-view="nonDocker" type="button">NON-DOCKER PROJECTS</button>
         </div>
         <div id="dockerProjectPanel" class="project-view active">
+          <div id="dockerProjectSummary" class="project-summary"></div>
           <div id="projects" class="projects"></div>
         </div>
         <div id="nonDockerProjectPanel" class="project-view">
+          <div id="nonDockerProjectSummary" class="project-summary"></div>
           <div id="nonDockerProjects" class="projects compact"></div>
         </div>
       </section>
@@ -266,6 +276,44 @@
 
       <section id="volumesTab" class="tab-panel">
         <div id="volumes" class="list-grid"></div>
+      </section>
+
+      <section id="codexAccountTab" class="tab-panel">
+        <div id="codexAccount" class="codex-grid"></div>
+      </section>
+
+      <section id="codexChatTab" class="tab-panel">
+        <div class="codex-actions">
+          <button id="codexNewSessionBtn" class="cut-button primary" type="button">NEW CHAT SESSION</button>
+          <a class="cut-button ghost" href="https://codex.cloudverra.com/chat" target="_blank" rel="noreferrer">OPEN CODEX CHAT</a>
+        </div>
+        <div id="codexChat" class="codex-chat-layout"></div>
+      </section>
+
+      <section id="codexSettingsTab" class="tab-panel">
+        <div id="codexSettings" class="codex-grid"></div>
+      </section>
+
+      <section id="codexApiTab" class="tab-panel">
+        <div id="codexApi" class="codex-grid"></div>
+      </section>
+
+      <section id="codexApiLogsTab" class="tab-panel">
+        <div class="codex-actions">
+          <button class="cut-button danger" type="button" data-codex-clear="apiLogs">CLEAR API LOGS</button>
+        </div>
+        <div id="codexApiLogs" class="codex-log-list"></div>
+      </section>
+
+      <section id="codexSystemLogsTab" class="tab-panel">
+        <div class="codex-actions">
+          <button class="cut-button danger" type="button" data-codex-clear="systemLogs">CLEAR SYSTEM LOGS</button>
+        </div>
+        <div id="codexSystemLogs" class="codex-log-list"></div>
+      </section>
+
+      <section id="codexAboutTab" class="tab-panel">
+        <div id="codexAbout" class="codex-grid"></div>
       </section>
 
       <section id="logsTab" class="tab-panel">

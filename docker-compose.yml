@@ -27,6 +27,12 @@ services:
       - DB_PATH=/data/project-manager.sqlite
       - NPM_CONTAINER=${NPM_CONTAINER}
       - PROXY_FORWARD_HOST=${PROXY_FORWARD_HOST}
+      - CODEXSESS_BASE_URL=${CODEXSESS_BASE_URL:-http://host.docker.internal:3099}
+      - CODEXSESS_PUBLIC_URL=${CODEXSESS_PUBLIC_URL:-https://codex.cloudverra.com}
+      - CODEXSESS_SOURCE_PATH=${CODEXSESS_SOURCE_PATH:-/root/CodexSess/codex-octa}
+      - CODEXSESS_SERVICE=${CODEXSESS_SERVICE:-codexsess.service}
+      - CODEXSESS_BINARY=${CODEXSESS_BINARY:-/root/CodexSess/codex-octa/codexsess}
+      - CODEXSESS_INTERNAL_TOKEN=${CODEXSESS_INTERNAL_TOKEN}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

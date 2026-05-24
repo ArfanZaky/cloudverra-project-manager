@@ -11,6 +11,7 @@ const pageTitle = document.getElementById('pageTitle');
 let currentUser = null;
 let activeTab = 'dashboard';
 let activeProjectView = 'docker';
+let activeCodexSessionId = '';
 let projectCache = [];
 let networkCache = [];
 
@@ -19,8 +20,10 @@ const els = {
   systemHealth: document.getElementById('systemHealth'),
   activityLogs: document.getElementById('activityLogs'),
   projects: document.getElementById('projects'),
+  dockerProjectSummary: document.getElementById('dockerProjectSummary'),
   dockerProjectPanel: document.getElementById('dockerProjectPanel'),
   nonDockerProjects: document.getElementById('nonDockerProjects'),
+  nonDockerProjectSummary: document.getElementById('nonDockerProjectSummary'),
   nonDockerProjectPanel: document.getElementById('nonDockerProjectPanel'),
   projectModal: document.getElementById('projectModal'),
   projectModalClose: document.getElementById('projectModalClose'),
@@ -65,6 +68,14 @@ const els = {
   networkContainerSelect: document.getElementById('networkContainerSelect'),
   networkLog: document.getElementById('networkLog'),
   volumes: document.getElementById('volumes'),
+  codexAccount: document.getElementById('codexAccount'),
+  codexChat: document.getElementById('codexChat'),
+  codexSettings: document.getElementById('codexSettings'),
+  codexApi: document.getElementById('codexApi'),
+  codexApiLogs: document.getElementById('codexApiLogs'),
+  codexSystemLogs: document.getElementById('codexSystemLogs'),
+  codexAbout: document.getElementById('codexAbout'),
+  codexNewSessionBtn: document.getElementById('codexNewSessionBtn'),
   logsForm: document.getElementById('logsForm'),
   logsContainerSelect: document.getElementById('logsContainerSelect'),
   logsOutput: document.getElementById('logsOutput'),
@@ -77,7 +88,8 @@ async function api(url, opts = {}) {
     headers: { 'Content-Type': 'application/json' },
     ...opts
   });
-  const data = await res.json();
+  const contentType = res.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await res.json() : { error: await res.text() };
   if (!res.ok) throw new Error(data.error || 'Request gagal');
   return data;
 }
@@ -217,6 +229,51 @@ function healthCard(title, value, detail = '', tone = '') {
   return card;
 }
 
+function summaryMiniCard(title, value, detail = '', tone = '') {
+  const card = document.createElement('article');
+  card.className = `summary-card ${tone}`;
+  card.innerHTML = `
+    <span>${escapeHtml(title)}</span>
+    <strong>${escapeHtml(value)}</strong>
+    <small>${escapeHtml(detail)}</small>
+  `;
+  return card;
+}
+
+function renderDockerProjectSummary(projects = []) {
+  const running = projects.filter((project) => project.state === 'running').length;
+  const stopped = projects.filter((project) => project.state !== 'running').length;
+  els.dockerProjectSummary.innerHTML = '';
+  els.dockerProjectSummary.append(
+    summaryMiniCard('Docker Projects', String(projects.length), 'visible project list', 'total'),
+    summaryMiniCard('Running', String(running), 'state = running', 'running'),
+    summaryMiniCard('Stopped', String(stopped), 'state != running', 'stopped')
+  );
+}
+
+function renderNonDockerProjectSummary(projects = []) {
+  const online = projects.filter((project) => project.status === 'online').length;
+  const offline = projects.filter((project) => project.status === 'offline').length;
+  const unknown = projects.filter((project) => !['online', 'offline'].includes(project.status)).length;
+  const statusCodes = projects.reduce((acc, project) => {
+    const key = project.statusCode ? String(project.statusCode) : 'No Code';
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
+  els.nonDockerProjectSummary.innerHTML = '';
+  els.nonDockerProjectSummary.append(
+    summaryMiniCard('Non-Docker Projects', String(projects.length), 'manual project list', 'total'),
+    summaryMiniCard('Online', String(online), 'status health online', 'running'),
+    summaryMiniCard('Offline', String(offline), 'status health offline', 'stopped'),
+    summaryMiniCard('Unknown', String(unknown), 'no domain/port or not checked', 'unknown')
+  );
+  Object.entries(statusCodes)
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .forEach(([code, count]) => {
+      els.nonDockerProjectSummary.appendChild(summaryMiniCard(`HTTP ${code}`, String(count), 'status code count', code.startsWith('2') || code.startsWith('3') ? 'running' : 'stopped'));
+    });
+}
+
 function renderSystemHealth(health) {
   els.systemHealth.innerHTML = '';
   if (!health) return empty(els.systemHealth, 'SYSTEM HEALTH UNAVAILABLE');
@@ -253,6 +310,393 @@ function renderActivityLogs(logs = []) {
     `;
     els.activityLogs.appendChild(item);
   });
+}
+
+async function codexApi(path, opts = {}) {
+  return api(`/api/codex${path}`, opts);
+}
+
+function codexAuthCard(error) {
+  const card = infoCard('CodexSess Auth Required', [
+    { value: error.message || String(error) },
+    { value: 'Login CodexSess masih terpisah. Buka CodexSess asli jika endpoint meminta session internal.' }
+  ], 'AUTH');
+  const link = document.createElement('a');
+  link.className = 'cut-button primary';
+  link.href = 'https://codex.cloudverra.com/auth/login';
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  link.textContent = 'OPEN CODEX LOGIN';
+  card.appendChild(link);
+  return card;
+}
+
+function jsonCard(title, value, badge = 'JSON') {
+  const card = infoCard(title, [], badge);
+  const pre = document.createElement('pre');
+  pre.className = 'terminal compact-terminal';
+  pre.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  card.appendChild(pre);
+  return card;
+}
+
+function codexRow(title, lines = [], badge = '') {
+  return infoCard(title, lines.map((value) => ({ value: text(value) })), badge);
+}
+
+function renderCodexError(target, error) {
+  target.innerHTML = '';
+  target.appendChild(codexAuthCard(error));
+}
+
+function renderLineLogs(target, lines = []) {
+  target.innerHTML = '';
+  if (!lines.length) return empty(target, 'NO LOGS');
+  const list = document.createElement('ul');
+  list.className = 'codex-log-ul';
+  lines.forEach((line) => {
+    const item = document.createElement('li');
+    item.textContent = typeof line === 'string' ? line : JSON.stringify(line);
+    list.appendChild(item);
+  });
+  target.appendChild(list);
+}
+
+function accountCard(account) {
+  const title = account.email || account.alias || account.id || 'Account';
+  return codexRow(title, [
+    `Alias: ${account.alias || '-'}`,
+    `Plan: ${account.plan_type || '-'}`,
+    `Active API: ${account.active_api ? 'yes' : 'no'} / CLI: ${account.active_cli ? 'yes' : 'no'}`,
+    `Revoked: ${account.revoked ? account.revoked_reason || 'yes' : 'no'}`
+  ], account.active ? 'ACTIVE' : 'ACCOUNT');
+}
+
+function sessionCard(session) {
+  const active = activeCodexSessionId && session.id === activeCodexSessionId;
+  const card = codexRow(session.title || session.id || 'Session', [
+    `Model: ${session.model || '-'}`,
+    `Workdir: ${session.work_dir || '-'}`,
+    `Sandbox: ${session.sandbox_mode || '-'}`,
+    `Updated: ${session.last_message_at || session.updated_at || '-'}`
+  ], active ? 'ACTIVE' : 'CHAT');
+  card.classList.toggle('codex-session-active', active);
+  card.appendChild(actionButton('VIEW', 'cut-button ghost', { codexSession: session.id }));
+  return card;
+}
+
+function codexMessageText(message) {
+  const raw = String(message.content || '');
+  if (message.role === 'event') {
+    try {
+      const event = JSON.parse(raw);
+      if (event?.item?.text) return event.item.text;
+      if (event?.delta) return event.delta;
+      return event?.type || raw;
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function codexFileUrl(url) {
+  const value = String(url || '');
+  if (!value) return '';
+  if (value.startsWith('/api/')) return `/api/codex${value.slice(4)}`;
+  return value;
+}
+
+function readImageAttachments(files) {
+  const selected = [...files].filter((file) => file.type.startsWith('image/')).slice(0, 4);
+  return Promise.all(selected.map((file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ name: file.name, mime_type: file.type, data_url: String(reader.result || '') });
+    reader.onerror = () => reject(new Error(`Gagal baca image: ${file.name}`));
+    reader.readAsDataURL(file);
+  })));
+}
+
+function renderCodexAttachments(container, attachments = []) {
+  const valid = attachments.filter((item) => item && item.url);
+  if (!valid.length) return;
+  const grid = document.createElement('div');
+  grid.className = 'codex-attachment-grid';
+  valid.forEach((attachment) => {
+    const href = codexFileUrl(attachment.url);
+    const link = document.createElement('a');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    link.className = 'codex-attachment';
+    const isImage = String(attachment.mime_type || attachment.MIMEType || '').startsWith('image/');
+    link.innerHTML = `
+      ${isImage ? `<img src="${escapeHtml(href)}" alt="${escapeHtml(attachment.name || 'image')}" />` : `<div class="codex-file-tile">${escapeHtml(attachment.name || 'file')}</div>`}
+      <strong>${escapeHtml(attachment.name || 'output')}</strong>
+      <small>${escapeHtml(attachment.mime_type || attachment.MIMEType || '')} / ${formatBytes(attachment.size_bytes || attachment.SizeBytes || 0)}</small>
+    `;
+    grid.appendChild(link);
+  });
+  container.appendChild(grid);
+}
+
+function renderCodexMessages(target, messages = []) {
+  target.innerHTML = '';
+  if (!messages.length) return empty(target, 'NO MESSAGES IN THIS SESSION');
+  messages.forEach((message) => {
+    const item = document.createElement('article');
+    item.className = `codex-message ${message.role || 'event'}`;
+    item.innerHTML = `
+      <div class="codex-message-head">
+        <strong>${escapeHtml(message.role || 'message')}</strong>
+        <small>${escapeHtml(message.created_at || '')}</small>
+      </div>
+      <p>${escapeHtml(codexMessageText(message))}</p>
+    `;
+    renderCodexAttachments(item, [
+      ...(Array.isArray(message.attachments) ? message.attachments : []),
+      ...(Array.isArray(message.output_attachments) ? message.output_attachments : [])
+    ]);
+    target.appendChild(item);
+  });
+}
+
+function renderCodexOutputs(target, outputs = []) {
+  const imageOutputs = outputs.filter((item) => String(item.mime_type || '').startsWith('image/'));
+  if (!imageOutputs.length) return;
+  const section = document.createElement('section');
+  section.className = 'codex-output-section';
+  section.innerHTML = '<h3>GENERATED IMAGES</h3>';
+  renderCodexAttachments(section, imageOutputs);
+  target.appendChild(section);
+}
+
+async function loadCodexSessionMessages(sessionId) {
+  const messageBox = document.getElementById('codexMessageList');
+  if (!messageBox) return;
+  empty(messageBox, 'LOADING SESSION MESSAGES');
+  const [data, outputData] = await Promise.all([
+    codexApi(`/coding/messages?session_id=${encodeURIComponent(sessionId)}&limit=80`),
+    codexApi(`/coding/output-files?session_id=${encodeURIComponent(sessionId)}`).catch(() => ({ files: [] }))
+  ]);
+  renderCodexMessages(messageBox, data.messages || []);
+  renderCodexOutputs(messageBox, outputData.files || outputData.output_files || []);
+}
+
+async function waitCodexChatJob(jobId, sessionId, log) {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    await loadCodexSessionMessages(sessionId).catch(() => {});
+    const { job } = await api(`/api/codex-chat/jobs/${jobId}`);
+    if (job.status === 'done') {
+      log.textContent = 'MESSAGE COMPLETE';
+      await loadCodexSessionMessages(sessionId);
+      return;
+    }
+    if (job.status === 'failed') {
+      log.textContent = job.error || 'CODEX CHAT FAILED';
+      return;
+    }
+    log.textContent = `CODEX IS WORKING... ${attempt + 1}`;
+  }
+  log.textContent = 'CODEX MASIH BERJALAN. Klik REFRESH CHAT untuk cek update.';
+}
+
+function renderCodexChatShell(sessions = [], runtime = null) {
+  if (!activeCodexSessionId && sessions[0]?.id) activeCodexSessionId = sessions[0].id;
+  const activeSession = sessions.find((session) => session.id === activeCodexSessionId) || sessions[0] || null;
+  if (activeSession?.id) activeCodexSessionId = activeSession.id;
+
+  els.codexChat.innerHTML = `
+    <aside class="codex-session-list" id="codexSessionList"></aside>
+    <section class="codex-chat-main">
+      <div class="codex-chat-head">
+        <div>
+          <strong>${escapeHtml(activeSession?.title || activeSession?.id || 'No active session')}</strong>
+          <small>${escapeHtml(runtime?.status || runtime?.state || 'runtime ready')} / ${escapeHtml(activeSession?.model || 'gpt-5.3-codex')}</small>
+        </div>
+        <button class="cut-button ghost" type="button" data-codex-refresh-chat="1">REFRESH CHAT</button>
+      </div>
+      <div id="codexMessageList" class="codex-message-list"></div>
+      <form id="codexChatForm" class="codex-chat-form">
+        <textarea name="content" required placeholder="Tulis pesan untuk Codex..."></textarea>
+        <input name="workDir" value="${escapeHtml(activeSession?.work_dir || '~/')}" placeholder="Workdir" />
+        <select name="sandboxMode">
+          <option value="write" ${activeSession?.sandbox_mode === 'write' ? 'selected' : ''}>write</option>
+          <option value="read-only" ${activeSession?.sandbox_mode === 'read-only' ? 'selected' : ''}>read-only</option>
+          <option value="danger-full-access" ${activeSession?.sandbox_mode === 'danger-full-access' ? 'selected' : ''}>danger-full-access</option>
+        </select>
+        <input name="images" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple />
+        <button class="cut-button primary" type="submit" ${activeSession?.id ? '' : 'disabled'}>SEND MESSAGE</button>
+      </form>
+      <pre id="codexChatLog"></pre>
+    </section>
+  `;
+
+  const list = document.getElementById('codexSessionList');
+  if (!sessions.length) {
+    list.appendChild(infoCard('No Sessions', [{ value: 'Klik NEW CHAT SESSION untuk mulai.' }], 'EMPTY'));
+  } else {
+    sessions.forEach((session) => list.appendChild(sessionCard(session)));
+  }
+
+  const form = document.getElementById('codexChatForm');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const log = document.getElementById('codexChatLog');
+    setFormBusy(form, true, 'PREPARING...');
+    try {
+      const payload = Object.fromEntries(new FormData(form).entries());
+      payload.session_id = activeCodexSessionId;
+      payload.model = activeSession?.model || 'gpt-5.3-codex';
+      payload.work_dir = payload.workDir || activeSession?.work_dir || '~/';
+      payload.sandbox_mode = payload.sandboxMode || activeSession?.sandbox_mode || 'write';
+      payload.attachments = await readImageAttachments(form.elements.images.files || []);
+      delete payload.workDir;
+      delete payload.sandboxMode;
+      delete payload.images;
+      setFormBusy(form, true, 'SENDING...');
+      log.textContent = 'QUEUEING MESSAGE...';
+      const { job } = await api('/api/codex-chat/send', { method: 'POST', body: JSON.stringify(payload) });
+      form.elements.content.value = '';
+      form.elements.images.value = '';
+      log.textContent = 'MESSAGE QUEUED. CODEX IS WORKING...';
+      await loadCodexSessionMessages(activeCodexSessionId);
+      await waitCodexChatJob(job.id, activeCodexSessionId, log);
+    } catch (err) {
+      log.textContent = err.message;
+    } finally {
+      setFormBusy(form, false);
+    }
+  });
+
+  if (activeCodexSessionId) {
+    loadCodexSessionMessages(activeCodexSessionId).catch((err) => {
+      const messageBox = document.getElementById('codexMessageList');
+      if (messageBox) empty(messageBox, err.message);
+    });
+  }
+}
+
+async function loadCodexAccount() {
+  empty(els.codexAccount, 'LOADING CODEX ACCOUNTS');
+  try {
+    const [accounts, total] = await Promise.all([
+      codexApi('/accounts?limit=50'),
+      codexApi('/accounts/total').catch(() => null)
+    ]);
+    els.codexAccount.innerHTML = '';
+    els.codexAccount.appendChild(codexRow('Account Summary', [
+      `Filtered: ${accounts.total_filtered ?? (accounts.accounts || []).length}`,
+      `Total: ${total?.total ?? total?.count ?? '-'}`,
+      'Dashboard CodexSess diganti nama menjadi Account di Project Manager.'
+    ], 'ACCOUNT'));
+    (accounts.accounts || []).forEach((account) => els.codexAccount.appendChild(accountCard(account)));
+    if (!(accounts.accounts || []).length) els.codexAccount.appendChild(infoCard('No Accounts', [{ value: 'Belum ada account CodexSess yang terbaca.' }], 'EMPTY'));
+  } catch (err) {
+    renderCodexError(els.codexAccount, err);
+  }
+}
+
+async function loadCodexChat() {
+  empty(els.codexChat, 'LOADING CODEX CHAT');
+  try {
+    const [sessions, runtime] = await Promise.all([
+      codexApi('/coding/sessions'),
+      codexApi('/coding/runtime/status').catch(() => null)
+    ]);
+    renderCodexChatShell(sessions.sessions || [], runtime);
+  } catch (err) {
+    renderCodexError(els.codexChat, err);
+  }
+}
+
+async function loadCodexSettings() {
+  empty(els.codexSettings, 'LOADING CODEX SETTINGS');
+  try {
+    const data = await codexApi('/settings');
+    els.codexSettings.innerHTML = '';
+    Object.entries(data || {}).forEach(([key, value]) => {
+      els.codexSettings.appendChild(typeof value === 'object' ? jsonCard(key, value, 'SETTING') : codexRow(key, [value], 'SETTING'));
+    });
+  } catch (err) {
+    renderCodexError(els.codexSettings, err);
+  }
+}
+
+async function loadCodexApi() {
+  empty(els.codexApi, 'LOADING CODEX API');
+  try {
+    const [settings, mappings, zoKeys] = await Promise.all([
+      codexApi('/settings').catch((err) => ({ error: err.message })),
+      codexApi('/model-mappings').catch((err) => ({ error: err.message })),
+      codexApi('/zo/keys').catch((err) => ({ error: err.message }))
+    ]);
+    els.codexApi.innerHTML = '';
+    els.codexApi.append(
+      codexRow('OpenAI Compatible API', [
+        'Public base: https://codex.cloudverra.com/v1',
+        'Project Manager proxy: /api/codex/v1',
+        'Endpoint /v1 tetap memakai API key untuk client eksternal.',
+        `API mode: ${settings.api_mode || '-'}`,
+        `OpenAI endpoint: ${settings.openai_endpoint || '-'}`
+      ], 'API'),
+      jsonCard('Available Models', settings.available_models || [], 'MODELS'),
+      jsonCard('Model Mappings', mappings, 'MAP'),
+      jsonCard('Zo Keys', zoKeys, 'ZO'),
+      jsonCard('Settings Snapshot', settings, 'CONFIG')
+    );
+  } catch (err) {
+    renderCodexError(els.codexApi, err);
+  }
+}
+
+async function loadCodexApiLogs() {
+  empty(els.codexApiLogs, 'LOADING API LOGS');
+  try {
+    const data = await codexApi('/logs?limit=400');
+    renderLineLogs(els.codexApiLogs, data.lines || data.logs || []);
+  } catch (err) {
+    renderCodexError(els.codexApiLogs, err);
+  }
+}
+
+async function loadCodexSystemLogs() {
+  empty(els.codexSystemLogs, 'LOADING SYSTEM LOGS');
+  try {
+    const data = await codexApi('/system/logs?limit=400');
+    renderLineLogs(els.codexSystemLogs, data.lines || data.logs || []);
+  } catch (err) {
+    renderCodexError(els.codexSystemLogs, err);
+  }
+}
+
+async function loadCodexAbout() {
+  empty(els.codexAbout, 'LOADING CODEX ABOUT');
+  try {
+    const [{ meta }, version] = await Promise.all([
+      codexApi('/meta'),
+      codexApi('/version/check', { method: 'POST', body: JSON.stringify({}) }).catch((err) => ({ error: err.message }))
+    ]);
+    els.codexAbout.innerHTML = '';
+    els.codexAbout.append(
+      codexRow('CodexSess Service', [
+        `Public URL: ${meta.publicUrl}`,
+        `Base URL: ${meta.baseUrl}`,
+        `Service: ${meta.service} / ${meta.serviceStatus}`,
+        `Health: ${meta.health.ok ? 'ok' : 'failed'} / ${meta.health.status || meta.health.error || '-'} / ${meta.health.responseMs}ms`
+      ], meta.health.ok ? 'ONLINE' : 'OFFLINE'),
+      codexRow('Source & Binary', [
+        `Source: ${meta.sourcePath}`,
+        `Source exists: ${meta.sourceStat.exists ? 'yes' : 'no'}`,
+        `Binary: ${meta.binary}`,
+        `Binary exists: ${meta.binaryStat.exists ? 'yes' : 'no'}`
+      ], 'DEPLOY'),
+      jsonCard('Version Check', version, 'ABOUT')
+    );
+  } catch (err) {
+    renderCodexError(els.codexAbout, err);
+  }
 }
 
 function proxyHostRow(host, projectName = '') {
@@ -360,6 +804,11 @@ function projectCard(project) {
 function nonDockerCard(project) {
   const domains = normalizeDomains(project.domains).join(', ') || 'No domain assigned';
   const ports = normalizeDomains(project.ports).join(', ') || 'No ports assigned';
+  const firstDomain = normalizeDomains(project.domains)[0] || '';
+  const firstPort = normalizeDomains(project.ports)[0] || '';
+  const viewUrl = firstDomain
+    ? (firstDomain.startsWith('http://') || firstDomain.startsWith('https://') ? firstDomain : `https://${firstDomain}`)
+    : (firstPort ? `http://127.0.0.1:${firstPort}` : '');
   const card = document.createElement('article');
   card.className = `data-card project-card ${project.status === 'online' ? 'running' : 'stopped'}`;
   card.innerHTML = `
@@ -381,6 +830,9 @@ function nonDockerCard(project) {
   `;
   const actions = document.createElement('div');
   actions.className = 'actions project-actions';
+  const viewButton = actionButton('VIEW', 'icon-action view', { viewUrl });
+  if (!viewUrl) viewButton.disabled = true;
+  actions.appendChild(viewButton);
   actions.appendChild(actionButton('EDIT', 'icon-action', {
     editNonDocker: project.id,
     nameLabel: project.nameLabel || '',
@@ -602,6 +1054,7 @@ async function loadProjects() {
   ]);
   renderProjectSelects(projects);
   const visibleProjects = projects.filter((project) => !project.dependency);
+  renderDockerProjectSummary(visibleProjects);
   els.projects.innerHTML = '';
   if (proxyError) {
     els.projects.appendChild(infoCard('Proxy Warning', [{ value: proxyError }], 'NPM'));
@@ -612,6 +1065,7 @@ async function loadProjects() {
     visibleProjects.forEach((project) => els.projects.appendChild(projectCard(project)));
   }
   els.nonDockerProjects.innerHTML = '';
+  renderNonDockerProjectSummary(nonDockerResult.projects || []);
   if (!nonDockerResult.projects.length) return empty(els.nonDockerProjects, 'NO NON-DOCKER PROJECTS');
   nonDockerResult.projects.forEach((project) => els.nonDockerProjects.appendChild(nonDockerCard(project)));
 }
@@ -768,6 +1222,13 @@ const loaders = {
   images: loadImages,
   networks: loadNetworks,
   volumes: loadVolumes,
+  codexAccount: loadCodexAccount,
+  codexChat: loadCodexChat,
+  codexSettings: loadCodexSettings,
+  codexApi: loadCodexApi,
+  codexApiLogs: loadCodexApiLogs,
+  codexSystemLogs: loadCodexSystemLogs,
+  codexAbout: loadCodexAbout,
   logs: loadLogsOptions,
   settings: loadSettings
 };
@@ -840,7 +1301,62 @@ els.nonDockerModal.addEventListener('click', (e) => {
 
 els.imageSort.addEventListener('change', loadImages);
 
+els.codexNewSessionBtn.addEventListener('click', async () => {
+  els.codexNewSessionBtn.disabled = true;
+  els.codexNewSessionBtn.textContent = 'CREATING...';
+  try {
+    const data = await codexApi('/coding/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: '',
+        model: 'gpt-5.3-codex',
+        work_dir: '~/',
+        sandbox_mode: 'write'
+      })
+    });
+    activeCodexSessionId = data.session?.id || '';
+    await loadCodexChat();
+  } catch (err) {
+    renderCodexError(els.codexChat, err);
+  } finally {
+    els.codexNewSessionBtn.disabled = false;
+    els.codexNewSessionBtn.textContent = 'NEW CHAT SESSION';
+  }
+});
+
 document.addEventListener('click', async (e) => {
+  const clearCodexBtn = e.target.closest('button[data-codex-clear]');
+  if (clearCodexBtn) {
+    const mode = clearCodexBtn.dataset.codexClear;
+    clearCodexBtn.disabled = true;
+    clearCodexBtn.textContent = 'CLEARING...';
+    try {
+      await codexApi(mode === 'systemLogs' ? '/system/logs' : '/logs', { method: 'DELETE' });
+      if (mode === 'systemLogs') await loadCodexSystemLogs();
+      else await loadCodexApiLogs();
+    } catch (err) {
+      const target = mode === 'systemLogs' ? els.codexSystemLogs : els.codexApiLogs;
+      renderCodexError(target, err);
+    } finally {
+      clearCodexBtn.disabled = false;
+      clearCodexBtn.textContent = mode === 'systemLogs' ? 'CLEAR SYSTEM LOGS' : 'CLEAR API LOGS';
+    }
+    return;
+  }
+
+  const codexSessionBtn = e.target.closest('button[data-codex-session]');
+  if (codexSessionBtn) {
+    activeCodexSessionId = codexSessionBtn.dataset.codexSession;
+    await loadCodexChat();
+    return;
+  }
+
+  const refreshCodexChatBtn = e.target.closest('button[data-codex-refresh-chat]');
+  if (refreshCodexChatBtn) {
+    await loadCodexChat();
+    return;
+  }
+
   const toggleToolsBtn = e.target.closest('button[data-toggle-tools]');
   if (toggleToolsBtn) {
     const card = toggleToolsBtn.closest('.project-card');
@@ -852,6 +1368,12 @@ document.addEventListener('click', async (e) => {
   const viewDomainBtn = e.target.closest('button[data-view-domain]');
   if (viewDomainBtn && viewDomainBtn.dataset.viewDomain) {
     window.open(`https://${viewDomainBtn.dataset.viewDomain}`, '_blank', 'noopener,noreferrer');
+    return;
+  }
+
+  const viewUrlBtn = e.target.closest('button[data-view-url]');
+  if (viewUrlBtn && viewUrlBtn.dataset.viewUrl) {
+    window.open(viewUrlBtn.dataset.viewUrl, '_blank', 'noopener,noreferrer');
     return;
   }
 

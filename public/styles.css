@@ -387,13 +387,19 @@ button, input, select, textarea {
 }
 
 .projects,
-.list-grid {
+.list-grid,
+.codex-grid {
   display: grid;
   gap: 14px;
 }
 
+#projects,
+#nonDockerProjects {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .compact {
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .dashboard-detail-grid {
@@ -670,6 +676,62 @@ button, input, select, textarea {
   animation: snap-in 160ms ease-out both;
 }
 
+.project-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 0 0 16px;
+}
+
+.summary-card {
+  min-width: 0;
+  padding: 14px;
+  color: var(--black);
+  background: var(--paper);
+  border: 5px solid var(--black);
+  box-shadow: 7px 7px 0 var(--red);
+  transform: skew(-2deg);
+}
+
+.summary-card.running {
+  box-shadow: 7px 7px 0 var(--green);
+}
+
+.summary-card.stopped {
+  box-shadow: 7px 7px 0 var(--red);
+}
+
+.summary-card.unknown,
+.summary-card.total {
+  box-shadow: 7px 7px 0 var(--yellow);
+}
+
+.summary-card span,
+.summary-card small {
+  display: block;
+  font-family: "Trebuchet MS", sans-serif;
+  font-weight: 900;
+  overflow-wrap: anywhere;
+}
+
+.summary-card span {
+  color: var(--red);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+}
+
+.summary-card strong {
+  display: block;
+  margin: 6px 0;
+  font-size: 2.5rem;
+  line-height: 1;
+}
+
+.summary-card small {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
 .two-col {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -928,6 +990,228 @@ code,
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
+.compact-terminal {
+  min-height: 180px;
+  max-height: 440px;
+  margin-top: 12px;
+}
+
+.codex-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0 0 16px;
+}
+
+.codex-chat-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 360px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.codex-session-list,
+.codex-chat-main {
+  min-width: 0;
+}
+
+.codex-session-list {
+  display: grid;
+  gap: 12px;
+  max-height: calc(100vh - 220px);
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.codex-session-active {
+  background: var(--yellow);
+  box-shadow: 8px 8px 0 var(--white);
+}
+
+.codex-chat-main {
+  display: grid;
+  gap: 12px;
+  color: var(--black);
+  background: var(--paper);
+  border: 5px solid var(--black);
+  box-shadow: 10px 10px 0 var(--red);
+  padding: 16px;
+}
+
+.codex-chat-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 14px;
+  padding-bottom: 12px;
+  border-bottom: 4px solid var(--black);
+}
+
+.codex-chat-head strong,
+.codex-chat-head small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.codex-chat-head strong {
+  color: var(--red);
+  font-size: 1.6rem;
+  line-height: 1;
+}
+
+.codex-chat-head small {
+  margin-top: 6px;
+  color: var(--muted);
+  font-family: "Trebuchet MS", sans-serif;
+  font-weight: 900;
+}
+
+.codex-message-list {
+  display: grid;
+  gap: 10px;
+  max-height: 58vh;
+  overflow: auto;
+  padding: 4px 8px 4px 0;
+}
+
+.codex-message {
+  padding: 12px;
+  background: var(--white);
+  border: 4px solid var(--black);
+  box-shadow: 5px 5px 0 var(--black);
+}
+
+.codex-message.user {
+  background: var(--yellow);
+}
+
+.codex-message.assistant {
+  background: #eaffd1;
+}
+
+.codex-message.event {
+  background: #efefef;
+}
+
+.codex-message-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.codex-message-head strong {
+  color: var(--red);
+  text-transform: uppercase;
+}
+
+.codex-message-head small,
+.codex-message p {
+  font-family: "Trebuchet MS", sans-serif;
+}
+
+.codex-message p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.codex-chat-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px 145px 180px auto;
+  gap: 10px;
+  align-items: end;
+  padding-top: 12px;
+  border-top: 4px solid var(--black);
+}
+
+.codex-attachment-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.codex-attachment {
+  display: block;
+  padding: 10px;
+  color: var(--black);
+  background: var(--paper);
+  border: 4px solid var(--black);
+  box-shadow: 5px 5px 0 var(--red);
+  text-decoration: none;
+}
+
+.codex-attachment img,
+.codex-file-tile {
+  width: 100%;
+  height: 160px;
+  object-fit: cover;
+  background: var(--black);
+  border: 3px solid var(--red);
+}
+
+.codex-file-tile {
+  display: grid;
+  place-items: center;
+  color: var(--yellow);
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+
+.codex-attachment strong,
+.codex-attachment small {
+  display: block;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+
+.codex-attachment small {
+  color: var(--muted);
+  font-family: "Trebuchet MS", sans-serif;
+  font-weight: 900;
+}
+
+.codex-output-section {
+  margin-top: 14px;
+  padding: 14px;
+  background: var(--yellow);
+  border: 5px solid var(--black);
+  box-shadow: 7px 7px 0 var(--red);
+}
+
+.codex-output-section h3 {
+  margin: 0 0 10px;
+  color: var(--red);
+  font-size: 1.7rem;
+  text-shadow: 2px 2px 0 var(--black);
+}
+
+.codex-log-list {
+  min-width: 0;
+}
+
+.codex-log-ul {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.codex-log-ul li {
+  padding: 12px;
+  color: var(--yellow);
+  background: var(--black);
+  border: 4px solid var(--red);
+  box-shadow: 5px 5px 0 var(--white);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .tool-output {
   max-height: 520px;
 }
@@ -1047,12 +1331,27 @@ code,
     grid-template-columns: 1fr;
   }
 
+  #projects,
+  #nonDockerProjects,
+  .compact {
+    grid-template-columns: 1fr;
+  }
+
   .health-grid {
     grid-template-columns: 1fr;
   }
 
   .proxy-row {
     grid-template-columns: 1fr;
+  }
+
+  .codex-chat-layout,
+  .codex-chat-form {
+    grid-template-columns: 1fr;
+  }
+
+  .codex-chat-head {
+    flex-direction: column;
   }
 }
 

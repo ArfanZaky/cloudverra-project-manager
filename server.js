@@ -16,7 +16,14 @@ const NPM_EMAIL = process.env.NPM_EMAIL || '';
 const NPM_PASSWORD = process.env.NPM_PASSWORD || '';
 const NPM_CONTAINER = process.env.NPM_CONTAINER || '';
 const PROXY_FORWARD_HOST = process.env.PROXY_FORWARD_HOST || '';
+const CODEXSESS_BASE_URL = (process.env.CODEXSESS_BASE_URL || 'http://127.0.0.1:3099').replace(/\/$/, '');
+const CODEXSESS_PUBLIC_URL = (process.env.CODEXSESS_PUBLIC_URL || 'https://codex.cloudverra.com').replace(/\/$/, '');
+const CODEXSESS_SOURCE_PATH = process.env.CODEXSESS_SOURCE_PATH || '/root/CodexSess/codex-octa';
+const CODEXSESS_SERVICE = process.env.CODEXSESS_SERVICE || 'codexsess.service';
+const CODEXSESS_BINARY = process.env.CODEXSESS_BINARY || '/usr/local/bin/codexsess';
+const CODEXSESS_INTERNAL_TOKEN = process.env.CODEXSESS_INTERNAL_TOKEN || '';
 const INFRA_CONTAINERS = new Set(['nginx-proxy-manager', 'project-manager']);
+const codexChatJobs = new Map();
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -893,7 +900,7 @@ function readBody(req) {
     let data = '';
     req.on('data', (chunk) => {
       data += chunk;
-      if (data.length > 1e6) reject(new Error('Payload terlalu besar'));
+      if (data.length > 50 * 1024 * 1024) reject(new Error('Payload terlalu besar'));
     });
     req.on('end', () => {
       if (!data) return resolve({});
@@ -905,6 +912,171 @@ function readBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+function readRawBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      chunks.push(chunk);
+      size += chunk.length;
+      if (size > 20 * 1024 * 1024) reject(new Error('Payload terlalu besar'));
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function codexRemotePath(pathname) {
+  const suffix = pathname.replace(/^\/api\/codex/, '') || '/';
+  if (suffix === '/' || suffix === '/meta') return suffix;
+  if (
+    suffix.startsWith('/api/') ||
+    suffix.startsWith('/v1') ||
+    suffix.startsWith('/zo/') ||
+    suffix.startsWith('/claude/') ||
+    suffix.startsWith('/auth/') ||
+    suffix === '/healthz'
+  ) {
+    return suffix;
+  }
+  return `/api${suffix}`;
+}
+
+async function commandText(command, args) {
+  try {
+    const { stdout } = await execFileAsync(command, args, { timeout: 5000 });
+    return String(stdout || '').trim();
+  } catch (error) {
+    if (error.code === 'ENOENT') return `${command} unavailable in container`;
+    return String(error.stdout || error.stderr || error.message || '').trim();
+  }
+}
+
+async function codexMeta() {
+  const healthStart = Date.now();
+  let health = { ok: false, error: '' };
+  try {
+    const response = await fetch(`${CODEXSESS_BASE_URL}/healthz`, { redirect: 'manual' });
+    health = { ok: response.ok, status: response.status, responseMs: Date.now() - healthStart };
+  } catch (error) {
+    health = { ok: false, error: error.message, responseMs: Date.now() - healthStart };
+  }
+
+  const [serviceStatus, binaryStat, sourceStat] = await Promise.all([
+    commandText('systemctl', ['is-active', CODEXSESS_SERVICE]),
+    fs.promises.stat(CODEXSESS_BINARY).then((stat) => ({
+      exists: true,
+      size: stat.size,
+      modifiedAt: stat.mtime.toISOString()
+    })).catch((error) => ({ exists: false, error: error.message })),
+    fs.promises.stat(CODEXSESS_SOURCE_PATH).then((stat) => ({
+      exists: true,
+      modifiedAt: stat.mtime.toISOString()
+    })).catch((error) => ({ exists: false, error: error.message }))
+  ]);
+
+  return {
+    publicUrl: CODEXSESS_PUBLIC_URL,
+    baseUrl: CODEXSESS_BASE_URL,
+    sourcePath: CODEXSESS_SOURCE_PATH,
+    service: CODEXSESS_SERVICE,
+    serviceStatus,
+    binary: CODEXSESS_BINARY,
+    binaryStat,
+    sourceStat,
+    health
+  };
+}
+
+async function proxyCodex(req, res, pathname) {
+  const remotePath = codexRemotePath(pathname);
+  if (remotePath === '/meta') return sendJson(res, 200, { meta: await codexMeta() });
+
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const target = `${CODEXSESS_BASE_URL}${remotePath}${url.search || ''}`;
+  const rawBody = ['GET', 'HEAD'].includes(req.method) ? undefined : await readRawBody(req);
+  const headers = {};
+  if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
+  if (req.headers.accept) headers.accept = req.headers.accept;
+  if (CODEXSESS_INTERNAL_TOKEN) headers['x-codexsess-internal-token'] = CODEXSESS_INTERNAL_TOKEN;
+
+  const response = await fetch(target, {
+    method: req.method,
+    headers,
+    body: rawBody,
+    redirect: 'manual'
+  });
+
+  const location = response.headers.get('location') || '';
+  if (response.status >= 300 && response.status < 400 && location.includes('/auth/login')) {
+    return sendJson(res, 401, {
+      error: 'CodexSess auth required',
+      loginUrl: `${CODEXSESS_PUBLIC_URL}${location.startsWith('/') ? location : `/auth/login`}`
+    });
+  }
+
+  const contentType = response.headers.get('content-type') || 'application/json; charset=utf-8';
+  const buffer = Buffer.from(await response.arrayBuffer());
+  res.writeHead(response.status, { 'Content-Type': contentType });
+  res.end(buffer);
+}
+
+function trimCodexChatJobs() {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const [id, job] of codexChatJobs.entries()) {
+    if ((job.updatedAt || job.createdAt || 0) < cutoff) codexChatJobs.delete(id);
+  }
+}
+
+function codexHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  if (CODEXSESS_INTERNAL_TOKEN) headers['X-CodexSess-Internal-Token'] = CODEXSESS_INTERNAL_TOKEN;
+  return headers;
+}
+
+function startCodexChatJob(payload) {
+  trimCodexChatJobs();
+  const id = crypto.randomBytes(12).toString('hex');
+  const now = Date.now();
+  codexChatJobs.set(id, {
+    id,
+    status: 'running',
+    sessionId: payload.session_id,
+    createdAt: now,
+    updatedAt: now,
+    error: ''
+  });
+
+  fetch(`${CODEXSESS_BASE_URL}/api/coding/chat`, {
+    method: 'POST',
+    headers: codexHeaders(),
+    body: JSON.stringify(payload)
+  })
+    .then(async (response) => {
+      const contentType = response.headers.get('content-type') || '';
+      const body = contentType.includes('application/json') ? await response.json() : { error: await response.text() };
+      const job = codexChatJobs.get(id);
+      if (!job) return;
+      if (!response.ok) {
+        job.status = 'failed';
+        job.error = body.error || body.message || JSON.stringify(body);
+      } else {
+        job.status = 'done';
+        job.result = body;
+      }
+      job.updatedAt = Date.now();
+    })
+    .catch((error) => {
+      const job = codexChatJobs.get(id);
+      if (!job) return;
+      job.status = 'failed';
+      job.error = error.message;
+      job.updatedAt = Date.now();
+    });
+
+  return codexChatJobs.get(id);
 }
 
 function serveStatic(req, res) {
@@ -972,6 +1144,27 @@ async function handleApi(req, res, pathname) {
 
   const user = await requireAuth(req, res);
   if (!user) return;
+
+  if (pathname === '/api/codex/meta' || pathname.startsWith('/api/codex/')) {
+    return proxyCodex(req, res, pathname);
+  }
+
+  if (req.method === 'POST' && pathname === '/api/codex-chat/send') {
+    const body = await readBody(req);
+    const sessionId = String(body.session_id || '').trim();
+    const content = String(body.content || '').trim();
+    if (!sessionId || !content) return sendJson(res, 400, { error: 'session_id dan content wajib diisi' });
+    const job = startCodexChatJob(body);
+    await logActivity(user, 'codex.chat.send', sessionId, 'Chat message queued');
+    return sendJson(res, 202, { ok: true, job });
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/codex-chat/jobs/')) {
+    const id = pathname.split('/')[4];
+    const job = codexChatJobs.get(id);
+    if (!job) return sendJson(res, 404, { error: 'Job tidak ditemukan' });
+    return sendJson(res, 200, { job });
+  }
 
   if (req.method === 'GET' && pathname === '/api/dashboard') {
     return sendJson(res, 200, await dashboardStats());
