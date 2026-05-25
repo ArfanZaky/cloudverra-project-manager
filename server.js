@@ -22,6 +22,7 @@ const CODEXSESS_SOURCE_PATH = process.env.CODEXSESS_SOURCE_PATH || '/root/CodexS
 const CODEXSESS_SERVICE = process.env.CODEXSESS_SERVICE || 'codexsess.service';
 const CODEXSESS_BINARY = process.env.CODEXSESS_BINARY || '/usr/local/bin/codexsess';
 const CODEXSESS_INTERNAL_TOKEN = process.env.CODEXSESS_INTERNAL_TOKEN || '';
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL || '';
 const CODEX_QUEUE_DIR = path.join(path.dirname(DB_PATH), 'codex-queue');
 const INFRA_CONTAINERS = new Set(['nginx-proxy-manager', 'project-manager']);
 const codexChatJobs = new Map();
@@ -68,6 +69,49 @@ async function listActivityLogs(limit = 18) {
     ORDER BY id DESC
     LIMIT ${safeLimit};
   `, true);
+}
+
+async function shellOutput(command, timeout = 15000) {
+  const { stdout } = await execFileAsync('sh', ['-lc', command], {
+    timeout,
+    maxBuffer: 10 * 1024 * 1024
+  });
+  return stdout || '';
+}
+
+async function sendDiscordAlert(title, detail, level = 'warning') {
+  if (!DISCORD_WEBHOOK_URL) return { sent: false, reason: 'webhook-not-configured' };
+  const alertKey = crypto.createHash('sha1').update(`${level}:${title}:${detail}`).digest('hex');
+  const recent = await sqlite(`
+    SELECT alert_key FROM alert_events
+    WHERE alert_key = ${sqlValue(alertKey)}
+      AND datetime(last_sent_at) > datetime('now', '-30 minutes')
+    LIMIT 1;
+  `, true);
+  if (recent.length) return { sent: false, reason: 'deduped' };
+  await fetch(DISCORD_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: 'Cloudverra Project Manager',
+      embeds: [{
+        title,
+        description: detail.slice(0, 3900),
+        color: level === 'critical' ? 0xff0033 : level === 'warning' ? 0xffcc00 : 0x44cc66,
+        timestamp: new Date().toISOString()
+      }]
+    })
+  }).catch(() => null);
+  await sqlite(`
+    INSERT INTO alert_events (alert_key, level, title, detail, last_sent_at)
+    VALUES (${sqlValue(alertKey)}, ${sqlValue(level)}, ${sqlValue(title)}, ${sqlValue(detail)}, CURRENT_TIMESTAMP)
+    ON CONFLICT(alert_key) DO UPDATE SET
+      level = excluded.level,
+      title = excluded.title,
+      detail = excluded.detail,
+      last_sent_at = CURRENT_TIMESTAMP;
+  `);
+  return { sent: true };
 }
 
 async function backupProjectManager() {
@@ -190,6 +234,14 @@ async function initDb() {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       completed_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS alert_events (
+      alert_key TEXT PRIMARY KEY,
+      level TEXT NOT NULL DEFAULT 'warning',
+      title TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      last_sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS project_deploy_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1353,6 +1405,230 @@ async function dashboardStats() {
   };
 }
 
+function splitValues(value) {
+  return String(value || '').split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+async function listeningPorts() {
+  const out = await shellOutput("ss -ltnpH | awk '{print $4\" \"$6}' | sed -E 's/.*:([0-9]+) /\\1 /' | sort -n | uniq", 10000).catch(() => '');
+  return out.split('\n').filter(Boolean).map((line) => {
+    const [port, ...rest] = line.trim().split(/\s+/);
+    return { port: Number(port), process: rest.join(' ') };
+  }).filter((item) => item.port);
+}
+
+async function systemdServices() {
+  const out = await shellOutput("systemctl list-units --type=service --state=running --no-legend --no-pager | awk '{print $1}'", 10000).catch(() => '');
+  return out.split('\n').map((item) => item.trim()).filter(Boolean);
+}
+
+async function pm2Processes() {
+  const out = await shellOutput('pm2 jlist 2>/dev/null || true', 10000).catch(() => '[]');
+  try {
+    return JSON.parse(out || '[]').map((item) => ({
+      name: item.name,
+      pid: item.pid,
+      status: item.pm2_env?.status,
+      cwd: item.pm2_env?.pm_cwd,
+      script: item.pm2_env?.pm_exec_path
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function sourceCandidates() {
+  const out = await shellOutput(
+    "find /root /home /opt /var/www /srv -maxdepth 3 \\( -name .git -o -name docker-compose.yml -o -name docker-compose.yaml -o -name compose.yaml -o -name package.json -o -name pyproject.toml -o -name composer.json -o -name artisan -o -name manage.py \\) 2>/dev/null | sort",
+    20000
+  ).catch(() => '');
+  const dirs = new Set();
+  out.split('\n').filter(Boolean).forEach((file) => {
+    dirs.add(file.endsWith('/.git') ? path.dirname(file) : path.dirname(file));
+  });
+  return [...dirs].filter((dir) => !dir.includes('/node_modules/')).slice(0, 300);
+}
+
+function projectOwnership(project, proxyHosts = []) {
+  const ports = project.hostPorts || splitValues(project.ports).map(Number).filter(Boolean);
+  const domains = project.domains || splitValues(project.domains);
+  return {
+    id: project.id,
+    name: project.displayName || project.name || project.nameLabel,
+    type: project.nameLabel ? 'non-docker' : 'docker',
+    source: project.composeWorkingDir || project.sourcePath || '',
+    container: project.name || '',
+    image: project.image || '',
+    composeFile: project.composeConfigFiles || '',
+    ports,
+    domains,
+    proxyHosts: proxyHosts.filter((host) =>
+      (host.domains || host.domain_names || []).some((domain) => domains.includes(domain)) ||
+      ports.includes(Number(host.forwardPort || host.forward_port))
+    ),
+    systemd: [],
+    pm2: [],
+    cron: []
+  };
+}
+
+async function ownershipMap() {
+  const [{ projects: dockerProjects }, nonDockerProjects, rawProxyHosts, services, pm2, ports] = await Promise.all([
+    listContainersWithDomains(),
+    listNonDockerProjects(),
+    listProxyHosts().catch(() => []),
+    systemdServices(),
+    pm2Processes(),
+    listeningPorts()
+  ]);
+  const proxyHosts = rawProxyHosts.map((host) => host.forwardHost ? host : normalizeProxyHost(host));
+  const owned = [
+    ...dockerProjects.filter((project) => !project.dependency).map((project) => projectOwnership(project, proxyHosts)),
+    ...nonDockerProjects.map((project) => projectOwnership(project, proxyHosts))
+  ];
+  for (const item of owned) {
+    const source = item.source || '';
+    item.systemd = services.filter((service) => source && service.toLowerCase().includes(path.basename(source).toLowerCase()));
+    item.pm2 = pm2.filter((proc) => source && String(proc.cwd || '').startsWith(source));
+    item.listeningPorts = ports.filter((port) => item.ports.includes(port.port));
+  }
+  return { ownership: owned, services, pm2, listeningPorts: ports, proxyHosts };
+}
+
+async function discoveryReport() {
+  const [{ ownership, listeningPorts: ports, proxyHosts }, sources] = await Promise.all([
+    ownershipMap(),
+    sourceCandidates()
+  ]);
+  const ownedPorts = new Set(ownership.flatMap((item) => item.ports.map(Number)));
+  const ownedDomains = new Set(ownership.flatMap((item) => item.domains));
+  const ownedSources = new Set(ownership.map((item) => item.source).filter(Boolean));
+  const ignoredPorts = new Set([53, 80, 81, 443, 631, 2212]);
+  const candidates = [];
+  for (const port of ports) {
+    if (ignoredPorts.has(port.port) || ownedPorts.has(port.port)) continue;
+    candidates.push({
+      id: `port-${port.port}`,
+      kind: 'listening-port',
+      name: `Port ${port.port}`,
+      ports: [port.port],
+      sourcePath: '',
+      domains: [],
+      reason: port.process || 'Listening port not mapped to project'
+    });
+  }
+  for (const host of proxyHosts) {
+    const domains = host.domains || host.domain_names || [];
+    const port = Number(host.forwardPort || host.forward_port);
+    if (domains.some((domain) => ownedDomains.has(domain)) || ownedPorts.has(port)) continue;
+    candidates.push({
+      id: `proxy-${host.id}`,
+      kind: 'stale-proxy',
+      name: domains.join(', ') || `Proxy ${host.id}`,
+      ports: port ? [port] : [],
+      domains,
+      sourcePath: '',
+      reason: `${host.forwardHost || host.forward_host}:${port} not mapped to project`
+    });
+  }
+  for (const source of sources) {
+    if ([...ownedSources].some((owned) => owned === source || source.startsWith(`${owned}${path.sep}`))) continue;
+    candidates.push({
+      id: `source-${crypto.createHash('sha1').update(source).digest('hex').slice(0, 10)}`,
+      kind: 'source-only',
+      name: path.basename(source),
+      ports: [],
+      domains: [],
+      sourcePath: source,
+      reason: 'Source folder detected but not mapped to project'
+    });
+  }
+  return { candidates: candidates.slice(0, 120), ownership };
+}
+
+async function healthMonitor(sendAlerts = false) {
+  const [{ projects: dockerProjects }, nonDockerProjects, rawProxyHosts] = await Promise.all([
+    listContainersWithDomains(),
+    listNonDockerProjects(),
+    listProxyHosts().catch(() => [])
+  ]);
+  const issues = [];
+  dockerProjects.filter((project) => !project.dependency).forEach((project) => {
+    if (project.state !== 'running') issues.push({ level: 'critical', title: `${project.displayName || project.name} stopped`, detail: project.status || project.state });
+    if (/unhealthy/i.test(project.status || '')) issues.push({ level: 'critical', title: `${project.displayName || project.name} unhealthy`, detail: project.status });
+  });
+  nonDockerProjects.forEach((project) => {
+    if (project.status === 'offline') issues.push({ level: 'critical', title: `${project.nameLabel} offline`, detail: project.lastError || `HTTP ${project.statusCode || '-'}` });
+    if (project.status === 'unknown') issues.push({ level: 'warning', title: `${project.nameLabel} unknown`, detail: project.lastError || 'No health target' });
+  });
+  const allPorts = new Set([
+    ...dockerProjects.flatMap((project) => project.hostPorts || []),
+    ...nonDockerProjects.flatMap((project) => splitValues(project.ports).map(Number))
+  ]);
+  rawProxyHosts.map(normalizeProxyHost).forEach((host) => {
+    if (!host.sslForced) issues.push({ level: 'warning', title: `SSL not forced: ${host.domains.join(', ')}`, detail: `${host.forwardHost}:${host.forwardPort}` });
+    if (!allPorts.has(Number(host.forwardPort))) issues.push({ level: 'warning', title: `Proxy not mapped: ${host.domains.join(', ')}`, detail: `${host.forwardHost}:${host.forwardPort}` });
+  });
+  if (sendAlerts) {
+    for (const issue of issues.slice(0, 20)) await sendDiscordAlert(issue.title, issue.detail, issue.level);
+  }
+  return { ok: issues.length === 0, issues, checkedAt: new Date().toISOString(), discordConfigured: Boolean(DISCORD_WEBHOOK_URL) };
+}
+
+async function deletePlan(projectId, deleteSource = false) {
+  const project = await getProject(projectId);
+  const source = safeSourcePath(project.composeWorkingDir);
+  const rawProxyHosts = await listProxyHosts().catch(() => []);
+  const proxyHosts = rawProxyHosts.map(normalizeProxyHost).filter((host) =>
+    host.forwardHost === project.name || (project.hostPorts || []).includes(Number(host.forwardPort))
+  );
+  return {
+    project: project.displayName || project.name,
+    items: [
+      { type: 'container', value: project.name, action: 'remove' },
+      { type: 'image', value: project.image, action: 'keep' },
+      { type: 'compose', value: project.composeConfigFiles || '-', action: 'keep' },
+      { type: 'source', value: project.composeWorkingDir || '-', action: deleteSource && source ? 'delete' : 'keep' },
+      ...proxyHosts.map((host) => ({ type: 'proxy', value: `${host.domains.join(', ')} -> ${host.forwardHost}:${host.forwardPort}`, action: 'keep' }))
+    ],
+    safeSource: Boolean(source)
+  };
+}
+
+async function diagnoseProject(projectId) {
+  const project = await getProject(projectId);
+  const checks = [];
+  checks.push({ name: 'container', ok: project.state === 'running', detail: `${project.state} / ${project.status}` });
+  checks.push({ name: 'source', ok: Boolean(project.composeWorkingDir && fs.existsSync(project.composeWorkingDir)), detail: project.composeWorkingDir || 'No source path' });
+  for (const port of project.hostPorts || []) {
+    const out = await shellOutput(`ss -ltnH 'sport = :${Number(port)}' | head -1`, 5000).catch(() => '');
+    checks.push({ name: `port ${port}`, ok: Boolean(out.trim()), detail: out.trim() || 'not listening' });
+  }
+  for (const domain of project.domains || []) {
+    const start = Date.now();
+    try {
+      const response = await fetch(`https://${domain}`, { method: 'HEAD', redirect: 'manual' });
+      checks.push({ name: `domain ${domain}`, ok: response.status < 500, detail: `HTTP ${response.status} / ${Date.now() - start}ms` });
+    } catch (error) {
+      checks.push({ name: `domain ${domain}`, ok: false, detail: error.message });
+    }
+  }
+  const logs = await docker(['logs', '--tail', '40', project.id]).catch((error) => error.message);
+  return { project, checks, logs };
+}
+
+function aiProjectPrompt(project) {
+  return [
+    `Analyze project [[${project.contextCode || project.name}]].`,
+    'Use the Project Manager context to inspect source, ports, domains, logs, git status, and runtime health.',
+    `Project: ${project.displayName || project.name}`,
+    `Source: ${project.composeWorkingDir || 'Unknown'}`,
+    `Ports: ${(project.hostPorts || []).join(', ') || project.ports || '-'}`,
+    `Domains: ${(project.domains || []).join(', ') || '-'}`,
+    'Give concrete findings and safe next steps.'
+  ].join('\n');
+}
+
 async function ensureNetwork() {
   try {
     await docker(['network', 'inspect', 'pm_public']);
@@ -2043,6 +2319,27 @@ async function handleApi(req, res, pathname) {
     return sendJson(res, 200, await dashboardStats());
   }
 
+  if (req.method === 'GET' && pathname === '/api/discovery') {
+    return sendJson(res, 200, await discoveryReport());
+  }
+
+  if (req.method === 'POST' && pathname === '/api/discovery/add') {
+    const body = await readBody(req);
+    const result = await createNonDockerProject({
+      nameLabel: body.nameLabel || body.name || 'Discovered Project',
+      domains: body.domains || '',
+      ports: Array.isArray(body.ports) ? body.ports.join('\n') : body.ports,
+      sourcePath: body.sourcePath || ''
+    });
+    await logActivity(user, 'discovery.add', body.nameLabel || body.name || '', 'Added discovered project as non-docker');
+    return sendJson(res, 201, { ok: true, ...result });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/health-monitor') {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    return sendJson(res, 200, await healthMonitor(url.searchParams.get('alert') === '1'));
+  }
+
   if (req.method === 'GET' && pathname === '/api/backup') {
     await logActivity(user, 'backup.create', 'project-manager', 'Backup exported');
     return sendJson(res, 200, await backupProjectManager());
@@ -2294,6 +2591,23 @@ async function handleApi(req, res, pathname) {
     return sendJson(res, 200, { ok: true, ...result });
   }
 
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/delete-plan')) {
+    const id = pathname.split('/')[3];
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    return sendJson(res, 200, await deletePlan(id, url.searchParams.get('deleteSource') === '1'));
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/diagnose')) {
+    const id = pathname.split('/')[3];
+    return sendJson(res, 200, await diagnoseProject(id));
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/ai-prompt')) {
+    const id = pathname.split('/')[3];
+    const project = await getProject(id);
+    return sendJson(res, 200, { prompt: aiProjectPrompt(project), project });
+  }
+
   if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/inspect')) {
     const id = pathname.split('/')[3];
     return sendJson(res, 200, await inspectProject(id));
@@ -2431,6 +2745,9 @@ initDb().then(() => {
   startCodexQueueWorker();
   setInterval(() => {
     checkNonDockerProjects().catch((error) => console.error('Non-Docker status check failed:', error.message));
+  }, 60000);
+  setInterval(() => {
+    healthMonitor(true).catch((error) => console.error('Health monitor failed:', error.message));
   }, 60000);
   server.listen(PORT, () => {
     console.log(`Project Manager running on :${PORT}`);

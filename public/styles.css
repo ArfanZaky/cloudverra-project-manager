@@ -510,6 +510,75 @@ button, input, select, textarea {
   font-weight: 900;
 }
 
+.delete-plan {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  color: var(--white);
+  background: var(--black);
+  border: 3px solid var(--red);
+}
+
+.delete-plan strong {
+  color: var(--yellow);
+}
+
+.delete-plan ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.delete-plan li {
+  display: grid;
+  grid-template-columns: 86px minmax(0, 1fr) 64px;
+  gap: 8px;
+  align-items: center;
+  padding: 7px;
+  background: #171717;
+  border: 2px solid var(--white);
+}
+
+.delete-plan span,
+.delete-plan b {
+  color: var(--yellow);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+}
+
+.delete-plan code {
+  overflow-wrap: anywhere;
+  color: var(--white);
+  background: transparent;
+}
+
+.diagnose-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.diagnose-grid article {
+  padding: 10px;
+  color: var(--black);
+  background: var(--yellow);
+  border: 3px solid var(--black);
+  box-shadow: 4px 4px 0 var(--red);
+}
+
+.diagnose-grid article.bad {
+  color: var(--white);
+  background: var(--red);
+}
+
+.diagnose-grid p {
+  margin: 5px 0 0;
+  overflow-wrap: anywhere;
+}
+
 .proxy-section {
   color: var(--black);
   background: var(--paper);

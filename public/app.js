@@ -42,6 +42,11 @@ const els = {
   dashboard: document.getElementById('dashboard'),
   systemHealth: document.getElementById('systemHealth'),
   activityLogs: document.getElementById('activityLogs'),
+  discoveryCandidates: document.getElementById('discoveryCandidates'),
+  ownershipMap: document.getElementById('ownershipMap'),
+  healthMonitor: document.getElementById('healthMonitor'),
+  refreshDiscoveryBtn: document.getElementById('refreshDiscoveryBtn'),
+  runHealthMonitorBtn: document.getElementById('runHealthMonitorBtn'),
   projects: document.getElementById('projects'),
   dockerProjectSummary: document.getElementById('dockerProjectSummary'),
   dockerProjectPanel: document.getElementById('dockerProjectPanel'),
@@ -65,6 +70,7 @@ const els = {
   deleteProjectForm: document.getElementById('deleteProjectForm'),
   deleteProjectName: document.getElementById('deleteProjectName'),
   deleteProjectSource: document.getElementById('deleteProjectSource'),
+  deleteProjectPlan: document.getElementById('deleteProjectPlan'),
   deleteProjectLog: document.getElementById('deleteProjectLog'),
   toolModal: document.getElementById('toolModal'),
   toolModalClose: document.getElementById('toolModalClose'),
@@ -245,7 +251,10 @@ function iconFor(label) {
     'USE CLI': 'CLI',
     REFRESH: '↺',
     PIN: '+',
-    UNPIN: '-'
+    UNPIN: '-',
+    ADD: '+',
+    DIAGNOSE: '!',
+    AI: 'AI'
   }[label] || '•';
 }
 
@@ -364,6 +373,81 @@ function renderActivityLogs(logs = []) {
     `;
     els.activityLogs.appendChild(item);
   });
+}
+
+function renderHealthMonitor(data = {}) {
+  if (!els.healthMonitor) return;
+  els.healthMonitor.innerHTML = '';
+  const issues = data.issues || [];
+  els.healthMonitor.append(
+    summaryMiniCard('Monitor Status', data.ok ? 'OK' : `${issues.length} ISSUES`, data.checkedAt || '-', data.ok ? 'running' : 'stopped'),
+    summaryMiniCard('Discord Alerts', data.discordConfigured ? 'ON' : 'OFF', 'dedupe 30 minutes', data.discordConfigured ? 'running' : 'unknown')
+  );
+  issues.slice(0, 6).forEach((issue) => {
+    els.healthMonitor.appendChild(summaryMiniCard(issue.title, issue.level, issue.detail || '-', issue.level === 'critical' ? 'stopped' : 'unknown'));
+  });
+}
+
+function renderDiscoveryCandidate(candidate) {
+  const card = document.createElement('article');
+  card.className = 'data-card project-card';
+  const ports = (candidate.ports || []).join(', ');
+  const domains = (candidate.domains || []).join(', ');
+  card.innerHTML = `
+    <div class="project-head">
+      <div>
+        <strong>${escapeHtml(candidate.name || candidate.id)}</strong>
+        <small>${escapeHtml(candidate.kind || 'candidate')}</small>
+      </div>
+      <span class="badge">DISCOVERED</span>
+    </div>
+    <div class="project-meta">
+      <div><span>Reason</span><p>${escapeHtml(candidate.reason || '-')}</p></div>
+      <div><span>Ports</span><code>${escapeHtml(ports || '-')}</code></div>
+      <div><span>Domains</span><p>${escapeHtml(domains || '-')}</p></div>
+      <div><span>Source</span><p>${escapeHtml(candidate.sourcePath || '-')}</p></div>
+    </div>
+  `;
+  const actions = document.createElement('div');
+  actions.className = 'actions project-actions';
+  actions.appendChild(actionButton('ADD', 'icon-action start', {
+    discoveryAdd: candidate.id,
+    nameLabel: candidate.name || '',
+    ports,
+    domains,
+    sourcePath: candidate.sourcePath || ''
+  }));
+  card.appendChild(actions);
+  return card;
+}
+
+function renderOwnershipItem(item) {
+  const card = infoCard(item.name || item.id, [
+    { value: `Type: ${item.type}` },
+    { value: `Container: ${item.container || '-'}` },
+    { value: `Source: ${item.source || '-'}` },
+    { value: `Ports: ${(item.ports || []).join(', ') || '-'}` },
+    { value: `Domains: ${(item.domains || []).join(', ') || '-'}` },
+    { value: `Proxy: ${(item.proxyHosts || []).map((host) => (host.domains || host.domain_names || []).join(', ')).filter(Boolean).join(' / ') || '-'}` }
+  ], 'OWNER');
+  return card;
+}
+
+async function loadDiscovery() {
+  empty(els.discoveryCandidates, 'LOADING DISCOVERY');
+  empty(els.ownershipMap, 'LOADING OWNERSHIP');
+  renderHealthMonitor({ issues: [], ok: true, checkedAt: 'loading', discordConfigured: false });
+  const [discovery, health] = await Promise.all([
+    api('/api/discovery'),
+    api('/api/health-monitor')
+  ]);
+  renderHealthMonitor(health);
+  els.discoveryCandidates.innerHTML = '';
+  if (!discovery.candidates?.length) empty(els.discoveryCandidates, 'NO NEW DISCOVERY');
+  else discovery.candidates.forEach((candidate) => els.discoveryCandidates.appendChild(renderDiscoveryCandidate(candidate)));
+  els.ownershipMap.innerHTML = '';
+  if (!discovery.ownership?.length) empty(els.ownershipMap, 'NO OWNERSHIP DATA');
+  else discovery.ownership.forEach((item) => els.ownershipMap.appendChild(renderOwnershipItem(item)));
 }
 
 async function codexApi(path, opts = {}) {
@@ -1861,6 +1945,14 @@ function projectCard(project) {
   });
   if (!project.domains || !project.domains.length) viewButton.disabled = true;
   actions.appendChild(viewButton);
+  actions.appendChild(actionButton('DIAGNOSE', 'icon-action tools', {
+    diagnoseProject: project.id,
+    projectName: project.displayName || project.name
+  }));
+  actions.appendChild(actionButton('AI', 'icon-action tools', {
+    aiProject: project.id,
+    projectName: project.displayName || project.name
+  }));
   actions.appendChild(actionButton('TOOLS', 'icon-action tools', { toggleTools: project.id }));
   actions.appendChild(actionButton('EDIT', 'icon-action', {
     editProject: project.id,
@@ -1985,8 +2077,23 @@ function openDeleteProjectModal(projectId, projectName, sourcePath) {
   els.deleteProjectForm.elements.deleteSource.disabled = !sourcePath;
   els.deleteProjectName.textContent = projectName;
   els.deleteProjectSource.textContent = sourcePath ? `Source: ${sourcePath}` : 'Source path tidak tersedia.';
+  els.deleteProjectPlan.innerHTML = '<strong>DELETE PLAN</strong><p>Loading ownership map...</p>';
   els.deleteProjectLog.textContent = '';
   els.deleteProjectModal.classList.remove('hidden');
+  loadDeleteProjectPlan(projectId, false).catch((err) => {
+    els.deleteProjectPlan.innerHTML = `<strong>DELETE PLAN</strong><p>${escapeHtml(err.message)}</p>`;
+  });
+}
+
+async function loadDeleteProjectPlan(projectId, deleteSource) {
+  const plan = await api(`/api/projects/${projectId}/delete-plan?deleteSource=${deleteSource ? '1' : '0'}`);
+  els.deleteProjectPlan.innerHTML = `
+    <strong>DELETE PLAN</strong>
+    <ul>
+      ${(plan.items || []).map((item) => `<li><span>${escapeHtml(item.type)}</span><code>${escapeHtml(item.value)}</code><b>${escapeHtml(item.action)}</b></li>`).join('')}
+    </ul>
+    <small>${plan.safeSource ? 'Source path passed safety check.' : 'Source path tidak aman/tidak tersedia untuk auto delete.'}</small>
+  `;
 }
 
 function openNonDockerModal(project = {}) {
@@ -2456,6 +2563,7 @@ async function loadSettings() {
 
 const loaders = {
   dashboard: loadDashboard,
+  discovery: loadDiscovery,
   projects: loadProjects,
   domains: loadDomains,
   users: loadUsers,
@@ -2583,6 +2691,22 @@ els.codexNewSessionBtn.addEventListener('click', async () => {
   } finally {
     els.codexNewSessionBtn.disabled = false;
     els.codexNewSessionBtn.textContent = 'NEW CHAT SESSION';
+  }
+});
+
+els.refreshDiscoveryBtn?.addEventListener('click', () => loadDiscovery().catch((err) => {
+  empty(els.discoveryCandidates, err.message);
+}));
+
+els.runHealthMonitorBtn?.addEventListener('click', async () => {
+  els.runHealthMonitorBtn.disabled = true;
+  els.runHealthMonitorBtn.textContent = 'CHECKING...';
+  try {
+    const data = await api('/api/health-monitor?alert=1');
+    renderHealthMonitor(data);
+  } finally {
+    els.runHealthMonitorBtn.disabled = false;
+    els.runHealthMonitorBtn.textContent = 'RUN HEALTH + ALERT';
   }
 });
 
@@ -2918,6 +3042,54 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  const discoveryAddBtn = e.target.closest('button[data-discovery-add]');
+  if (discoveryAddBtn) {
+    discoveryAddBtn.disabled = true;
+    discoveryAddBtn.textContent = 'ADDING...';
+    await api('/api/discovery/add', {
+      method: 'POST',
+      body: JSON.stringify({
+        nameLabel: discoveryAddBtn.dataset.nameLabel,
+        domains: discoveryAddBtn.dataset.domains,
+        ports: discoveryAddBtn.dataset.ports,
+        sourcePath: discoveryAddBtn.dataset.sourcePath
+      })
+    });
+    await loadDiscovery();
+    return;
+  }
+
+  const diagnoseProjectBtn = e.target.closest('button[data-diagnose-project]');
+  if (diagnoseProjectBtn) {
+    const body = document.createElement('div');
+    body.innerHTML = '<pre class="terminal tool-output">RUNNING DIAGNOSE...</pre>';
+    openToolModal(`DIAGNOSE ${diagnoseProjectBtn.dataset.projectName}`, body);
+    try {
+      const data = await api(`/api/projects/${diagnoseProjectBtn.dataset.diagnoseProject}/diagnose`);
+      body.innerHTML = `
+        <div class="diagnose-grid">
+          ${(data.checks || []).map((check) => `<article class="${check.ok ? 'ok' : 'bad'}"><strong>${escapeHtml(check.name)}</strong><p>${escapeHtml(check.detail)}</p></article>`).join('')}
+        </div>
+        <pre class="terminal tool-output">${escapeHtml(data.logs || '')}</pre>
+      `;
+    } catch (err) {
+      body.innerHTML = `<pre class="terminal tool-output">${escapeHtml(err.message)}</pre>`;
+    }
+    return;
+  }
+
+  const aiProjectBtn = e.target.closest('button[data-ai-project]');
+  if (aiProjectBtn) {
+    const data = await api(`/api/projects/${aiProjectBtn.dataset.aiProject}/ai-prompt`);
+    activeTab = 'codexChat';
+    switchTab('codexChat');
+    window.setTimeout(() => {
+      const form = document.getElementById('codexChatForm');
+      if (form) form.elements.content.value = data.prompt;
+    }, 700);
+    return;
+  }
+
   const editProjectBtn = e.target.closest('button[data-edit-project]');
   if (editProjectBtn) {
     openProjectModal(editProjectBtn.dataset.editProject, editProjectBtn.dataset.label, editProjectBtn.dataset.domains);
@@ -2999,6 +3171,10 @@ els.projectModal.addEventListener('click', (e) => {
 els.deleteProjectClose.addEventListener('click', closeDeleteProjectModal);
 els.deleteProjectModal.addEventListener('click', (e) => {
   if (e.target === els.deleteProjectModal) closeDeleteProjectModal();
+});
+els.deleteProjectForm.elements.deleteSource.addEventListener('change', () => {
+  const id = els.deleteProjectForm.elements.id.value;
+  if (id) loadDeleteProjectPlan(id, els.deleteProjectForm.elements.deleteSource.checked).catch(() => {});
 });
 
 els.toolModalClose.addEventListener('click', closeToolModal);

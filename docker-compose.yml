@@ -33,6 +33,7 @@ services:
       - CODEXSESS_SERVICE=${CODEXSESS_SERVICE:-codexsess.service}
       - CODEXSESS_BINARY=${CODEXSESS_BINARY:-/root/CodexSess/codex-octa/codexsess}
       - CODEXSESS_INTERNAL_TOKEN=${CODEXSESS_INTERNAL_TOKEN}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

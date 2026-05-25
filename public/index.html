@@ -41,6 +41,7 @@
           <span>Hapus source code / files jika tersedia</span>
         </label>
         <small>Delete akan stop dan remove service/container. Opsi hapus files akan menghapus folder source project dari server.</small>
+        <div id="deleteProjectPlan" class="delete-plan"></div>
         <button class="cut-button danger" type="submit">DELETE SERVICE</button>
       </form>
       <pre id="deleteProjectLog"></pre>
@@ -141,6 +142,7 @@
           <div class="menu-group">Workspace</div>
           <button class="tab active" data-tab="dashboard">Dashboard</button>
           <button class="tab" data-tab="projects">Projects</button>
+          <button class="tab" data-tab="discovery">Discovery</button>
           <button class="tab" data-tab="domains">Domains / Proxy</button>
           <div class="menu-group">Docker</div>
           <button class="tab" data-tab="images">Docker Images</button>
@@ -187,6 +189,24 @@
           <section>
             <h3 class="section-title">ACTIVITY LOGS</h3>
             <div id="activityLogs" class="activity-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="discoveryTab" class="tab-panel">
+        <div class="section-toolbar">
+          <button id="runHealthMonitorBtn" class="cut-button primary" type="button">RUN HEALTH + ALERT</button>
+          <button id="refreshDiscoveryBtn" class="cut-button ghost" type="button">REFRESH DISCOVERY</button>
+        </div>
+        <div id="healthMonitor" class="project-summary"></div>
+        <div class="dashboard-detail-grid">
+          <section>
+            <h3 class="section-title">DISCOVERED</h3>
+            <div id="discoveryCandidates" class="projects compact"></div>
+          </section>
+          <section>
+            <h3 class="section-title">OWNERSHIP MAP</h3>
+            <div id="ownershipMap" class="list-grid"></div>
           </section>
         </div>
       </section>
