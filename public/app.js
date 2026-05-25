@@ -11,9 +11,29 @@ const pageTitle = document.getElementById('pageTitle');
 let currentUser = null;
 let activeTab = 'dashboard';
 let activeProjectView = 'docker';
-let activeCodexSessionId = '';
+let activeCodexSessionId = localStorage.getItem('pm-active-codex-session') || '';
+let codexCompactMode = true;
+let codexCompactBySession = JSON.parse(localStorage.getItem('pm-codex-compact-by-session') || '{}');
+let codexSessionSearch = '';
+let codexSessionModelFilter = 'all';
+let codexPinnedSessions = new Set(JSON.parse(localStorage.getItem('pm-codex-pinned-sessions') || '[]'));
+let activeTerminalSessionId = '';
+let terminalPollTimer = null;
 let projectCache = [];
 let networkCache = [];
+let aiAgentCache = [];
+let selectedCodexAgentId = '';
+let preserveCodexAgentSelection = false;
+let codexUnboundAgentSessions = new Set(JSON.parse(localStorage.getItem('pm-codex-unbound-agent-sessions') || '[]'));
+let codexPendingPreviewUrls = [];
+let codexAttachmentManagerOpen = false;
+let codexAttachmentFilter = 'all';
+let codexAttachmentItems = [];
+const codexChatQueues = new Map();
+const codexQueueDispatching = new Set();
+let codexQueueMonitorTimer = null;
+let codexPersistentQueueMonitorTimer = null;
+const CODEX_AGENT_MODELS = ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.2-codex'];
 
 const els = {
   dashboard: document.getElementById('dashboard'),
@@ -68,6 +88,14 @@ const els = {
   networkContainerSelect: document.getElementById('networkContainerSelect'),
   networkLog: document.getElementById('networkLog'),
   volumes: document.getElementById('volumes'),
+  aiAgents: document.getElementById('aiAgents'),
+  aiAgentEditor: document.getElementById('aiAgentEditor'),
+  aiAgentForm: document.getElementById('aiAgentForm'),
+  aiAgentParentSelect: document.getElementById('aiAgentParentSelect'),
+  aiAgentFormTitle: document.getElementById('aiAgentFormTitle'),
+  aiAgentSubmitBtn: document.getElementById('aiAgentSubmitBtn'),
+  aiAgentCancelBtn: document.getElementById('aiAgentCancelBtn'),
+  aiAgentLog: document.getElementById('aiAgentLog'),
   codexAccount: document.getElementById('codexAccount'),
   codexChat: document.getElementById('codexChat'),
   codexSettings: document.getElementById('codexSettings'),
@@ -76,6 +104,7 @@ const els = {
   codexSystemLogs: document.getElementById('codexSystemLogs'),
   codexAbout: document.getElementById('codexAbout'),
   codexNewSessionBtn: document.getElementById('codexNewSessionBtn'),
+  restoreBackupInput: document.getElementById('restoreBackupInput'),
   logsForm: document.getElementById('logsForm'),
   logsContainerSelect: document.getElementById('logsContainerSelect'),
   logsOutput: document.getElementById('logsOutput'),
@@ -90,12 +119,23 @@ async function api(url, opts = {}) {
   });
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : { error: await res.text() };
-  if (!res.ok) throw new Error(data.error || 'Request gagal');
+  if (!res.ok) {
+    const error = new Error(data.error || 'Request gagal');
+    error.status = res.status;
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 
 function text(value) {
   return value === undefined || value === null || value === '' ? '-' : String(value);
+}
+
+function canonicalSandboxMode(value) {
+  return ['full', 'full-access', 'danger-full-access'].includes(String(value || '').trim().toLowerCase())
+    ? 'full-access'
+    : 'workspace-write';
 }
 
 function formatBytes(value) {
@@ -113,6 +153,11 @@ function escapeHtml(value) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#039;');
+}
+
+function revokeCodexPendingPreviews() {
+  codexPendingPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+  codexPendingPreviewUrls = [];
 }
 
 function setLog(el, value) {
@@ -191,7 +236,13 @@ function iconFor(label) {
     SHELL: '>_',
     INSPECT: '⌕',
     STATS: '▥',
-    COMPOSE: '{}'
+    COMPOSE: '{}',
+    GIT: 'G',
+    'USE API': 'API',
+    'USE CLI': 'CLI',
+    REFRESH: '↺',
+    PIN: '+',
+    UNPIN: '-'
   }[label] || '•';
 }
 
@@ -319,7 +370,7 @@ async function codexApi(path, opts = {}) {
 function codexAuthCard(error) {
   const card = infoCard('CodexSess Auth Required', [
     { value: error.message || String(error) },
-    { value: 'Login CodexSess masih terpisah. Buka CodexSess asli jika endpoint meminta session internal.' }
+    { value: 'Session Project Manager seharusnya diteruskan melalui internal bridge. Periksa runtime/token bridge bila pesan ini tetap muncul.' }
   ], 'AUTH');
   const link = document.createElement('a');
   link.className = 'cut-button primary';
@@ -344,9 +395,41 @@ function codexRow(title, lines = [], badge = '') {
   return infoCard(title, lines.map((value) => ({ value: text(value) })), badge);
 }
 
+function codexRuntimeStatus(value) {
+  const status = String(value || 'idle').trim().toLowerCase();
+  return status === 'running' || status === 'starting' ? 'running' : 'idle';
+}
+
+function updateCodexRuntimeStatus(sessionId, statusValue) {
+  const status = codexRuntimeStatus(statusValue);
+  const card = document.querySelector(`[data-codex-runtime-session="${CSS.escape(String(sessionId || ''))}"]`);
+  if (card) {
+    card.classList.toggle('running', status === 'running');
+    card.classList.toggle('idle', status === 'idle');
+    const badge = card.querySelector('.badge');
+    if (badge) badge.textContent = status.toUpperCase();
+    const line = card.querySelector('[data-codex-runtime-line]');
+    if (line) line.textContent = `Status: ${status}`;
+  }
+  if (String(sessionId || '') !== activeCodexSessionId) return;
+  const pill = document.querySelector('[data-active-codex-runtime]');
+  if (!pill) return;
+  pill.classList.toggle('running', status === 'running');
+  pill.classList.toggle('idle', status === 'idle');
+  pill.querySelector('span').textContent = status.toUpperCase();
+}
+
 function renderCodexError(target, error) {
   target.innerHTML = '';
-  target.appendChild(codexAuthCard(error));
+  const needsAuth = error.status === 401 || /auth|required|login/i.test(String(error.message || ''));
+  if (needsAuth) {
+    target.appendChild(codexAuthCard(error));
+    return;
+  }
+  target.appendChild(infoCard('CodexSess Request Failed', [
+    { value: error.message || String(error) },
+    { value: 'Backend Project Manager atau endpoint CodexSess belum aktif dengan versi terbaru.' }
+  ], 'ERROR'));
 }
 
 function renderLineLogs(target, lines = []) {
@@ -364,29 +447,69 @@ function renderLineLogs(target, lines = []) {
 
 function accountCard(account) {
   const title = account.email || account.alias || account.id || 'Account';
-  return codexRow(title, [
+  const usage = account.usage || {};
+  const hourlyPct = usage.HourlyPct ?? usage.hourly_pct ?? usage.hourlyPct ?? '-';
+  const weeklyPct = usage.WeeklyPct ?? usage.weekly_pct ?? usage.weeklyPct ?? '-';
+  const hourlyReset = usage.HourlyResetAt ?? usage.hourly_reset_at ?? usage.hourlyResetAt ?? '-';
+  const weeklyReset = usage.WeeklyResetAt ?? usage.weekly_reset_at ?? usage.weeklyResetAt ?? '-';
+  const lastError = usage.LastError ?? usage.last_error ?? usage.lastError ?? '';
+  const card = codexRow(title, [
     `Alias: ${account.alias || '-'}`,
     `Plan: ${account.plan_type || '-'}`,
     `Active API: ${account.active_api ? 'yes' : 'no'} / CLI: ${account.active_cli ? 'yes' : 'no'}`,
     `Revoked: ${account.revoked ? account.revoked_reason || 'yes' : 'no'}`
   ], account.active ? 'ACTIVE' : 'ACCOUNT');
+  const limits = document.createElement('div');
+  limits.className = 'account-limit-grid';
+  limits.innerHTML = `
+    <div><span>Hourly Limit</span><strong>${escapeHtml(hourlyPct)}%</strong><small>Reset: ${escapeHtml(hourlyReset)}</small></div>
+    <div><span>Weekly Limit</span><strong>${escapeHtml(weeklyPct)}%</strong><small>Reset: ${escapeHtml(weeklyReset)}</small></div>
+    ${lastError ? `<div class="limit-error"><span>Usage Error</span><p>${escapeHtml(lastError)}</p></div>` : ''}
+  `;
+  card.appendChild(limits);
+  const actions = document.createElement('div');
+  actions.className = 'actions account-actions';
+  actions.append(
+    actionButton('USE API', 'cut-button primary', { codexAccountAction: 'use-api', accountId: account.id }),
+    actionButton('USE CLI', 'cut-button ghost', { codexAccountAction: 'use-cli', accountId: account.id }),
+    actionButton('REFRESH', 'cut-button ghost', { codexAccountAction: 'refresh', accountId: account.id })
+  );
+  card.appendChild(actions);
+  return card;
 }
 
 function sessionCard(session) {
   const active = activeCodexSessionId && session.id === activeCodexSessionId;
+  const pinned = codexPinnedSessions.has(session.id);
+  const status = codexRuntimeStatus(session.runtime_status);
   const card = codexRow(session.title || session.id || 'Session', [
+    `Status: ${status}`,
     `Model: ${session.model || '-'}`,
     `Workdir: ${session.work_dir || '-'}`,
     `Sandbox: ${session.sandbox_mode || '-'}`,
     `Updated: ${session.last_message_at || session.updated_at || '-'}`
-  ], active ? 'ACTIVE' : 'CHAT');
+  ], status.toUpperCase());
+  card.dataset.codexRuntimeSession = session.id;
+  card.querySelector('p').dataset.codexRuntimeLine = '1';
   card.classList.toggle('codex-session-active', active);
+  card.classList.toggle('running', status === 'running');
+  card.classList.toggle('idle', status === 'idle');
+  card.classList.toggle('codex-session-pinned', pinned);
   card.appendChild(actionButton('VIEW', 'cut-button ghost', { codexSession: session.id }));
+  card.appendChild(actionButton(pinned ? 'UNPIN' : 'PIN', 'cut-button ghost', { codexPinSession: session.id }));
+  card.appendChild(actionButton('EDIT', 'cut-button ghost', {
+    codexRenameSession: session.id,
+    sessionTitle: session.title || ''
+  }));
+  card.appendChild(actionButton('DELETE', 'cut-button danger', { codexDeleteSession: session.id }));
   return card;
 }
 
 function codexMessageText(message) {
   const raw = String(message.content || '');
+  if (message.role === 'user' && raw.includes('[USER REQUEST]\n')) {
+    return raw.split('[USER REQUEST]\n').pop().trim();
+  }
   if (message.role === 'event') {
     try {
       const event = JSON.parse(raw);
@@ -400,6 +523,27 @@ function codexMessageText(message) {
   return raw;
 }
 
+function normalizeCodexDisplayMessage(message) {
+  const role = String(message.role || '').toLowerCase();
+  if (role !== 'event') return message;
+  try {
+    const event = JSON.parse(String(message.content || '{}'));
+    const item = event.item || {};
+    const text = String(item.text || event.text || '').trim();
+    if (text && (item.type === 'agent_message' || event.type === 'agent_message' || event.type === 'item.completed')) {
+      return {
+        ...message,
+        role: 'assistant',
+        content: text,
+        normalizedFromEvent: true
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function codexFileUrl(url) {
   const value = String(url || '');
   if (!value) return '';
@@ -407,12 +551,19 @@ function codexFileUrl(url) {
   return value;
 }
 
-function readImageAttachments(files) {
-  const selected = [...files].filter((file) => file.type.startsWith('image/')).slice(0, 4);
+function readChatAttachments(files) {
+  const selected = [...files].slice(0, 4);
   return Promise.all(selected.map((file) => new Promise((resolve, reject) => {
+    if (file.size > 10 * 1024 * 1024) {
+      reject(new Error(`File terlalu besar (maks 10 MB): ${file.name}`));
+      return;
+    }
     const reader = new FileReader();
-    reader.onload = () => resolve({ name: file.name, mime_type: file.type, data_url: String(reader.result || '') });
-    reader.onerror = () => reject(new Error(`Gagal baca image: ${file.name}`));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '').replace(/^data:;/, 'data:application/octet-stream;');
+      resolve({ name: file.name || 'clipboard-file', mime_type: file.type || 'application/octet-stream', data_url: dataUrl });
+    };
+    reader.onerror = () => reject(new Error(`Gagal baca file: ${file.name}`));
     reader.readAsDataURL(file);
   })));
 }
@@ -440,24 +591,69 @@ function renderCodexAttachments(container, attachments = []) {
   container.appendChild(grid);
 }
 
-function renderCodexMessages(target, messages = []) {
+function renderCodexMessages(target, messages = [], outputs = []) {
   target.innerHTML = '';
-  if (!messages.length) return empty(target, 'NO MESSAGES IN THIS SESSION');
-  messages.forEach((message) => {
+  const imageOutputs = outputs.filter((output) => String(output.mime_type || '').startsWith('image/'));
+  const outputByTurn = imageOutputs.reduce((acc, output) => {
+    const turnId = String(output.turn_id || '').trim();
+    if (!turnId) return acc;
+    if (!acc[turnId]) acc[turnId] = [];
+    acc[turnId].push(output);
+    return acc;
+  }, {});
+  const matchedOutputKeys = new Set();
+  const displayMessages = messages
+    .map(normalizeCodexDisplayMessage)
+    .filter(Boolean)
+    .sort((a, b) => Number(a.sequence_no || 0) - Number(b.sequence_no || 0));
+  if (!displayMessages.length) return empty(target, 'NO MESSAGES IN THIS SESSION');
+  const lastAssistantByTurn = new Map();
+  const lastMessageByTurn = new Map();
+  displayMessages.forEach((message, index) => {
+    const turnId = String(message.turn_id || '').trim();
+    if (!turnId) return;
+    lastMessageByTurn.set(turnId, index);
+    if (String(message.role || '').toLowerCase() === 'assistant') lastAssistantByTurn.set(turnId, index);
+  });
+  target.classList.toggle('compact-mode', codexCompactMode);
+  displayMessages.forEach((message, index) => {
     const item = document.createElement('article');
     item.className = `codex-message ${message.role || 'event'}`;
+    const turnId = String(message.turn_id || '').trim();
+    const isAssistantMessage = String(message.role || '').toLowerCase() === 'assistant';
+    const turnOutputs = isAssistantMessage && lastAssistantByTurn.get(turnId) === index
+      ? (outputByTurn[turnId] || [])
+      : [];
+    if (turnOutputs.length) matchedOutputKeys.add(String(message.turn_id || '').trim());
     item.innerHTML = `
       <div class="codex-message-head">
-        <strong>${escapeHtml(message.role || 'message')}</strong>
+        <strong>${escapeHtml(message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'You' : message.role || 'message')}</strong>
         <small>${escapeHtml(message.created_at || '')}</small>
       </div>
       <p>${escapeHtml(codexMessageText(message))}</p>
     `;
     renderCodexAttachments(item, [
       ...(Array.isArray(message.attachments) ? message.attachments : []),
-      ...(Array.isArray(message.output_attachments) ? message.output_attachments : [])
+      ...(Array.isArray(message.output_attachments) ? message.output_attachments : []),
+      ...turnOutputs
     ]);
     target.appendChild(item);
+    if (turnId && !lastAssistantByTurn.has(turnId) && lastMessageByTurn.get(turnId) === index && outputByTurn[turnId]?.length) {
+      const outputItem = document.createElement('article');
+      outputItem.className = 'codex-message assistant output-only';
+      outputItem.innerHTML = `
+        <div class="codex-message-head">
+          <strong>Assistant Output</strong>
+          <small>generated image</small>
+        </div>
+      `;
+      renderCodexAttachments(outputItem, outputByTurn[turnId]);
+      matchedOutputKeys.add(turnId);
+      target.appendChild(outputItem);
+    }
+  });
+  requestAnimationFrame(() => {
+    target.scrollTop = target.scrollHeight;
   });
 }
 
@@ -471,7 +667,45 @@ function renderCodexOutputs(target, outputs = []) {
   target.appendChild(section);
 }
 
+function paintCodexAttachmentManager() {
+  const panel = document.getElementById('codexAttachmentManager');
+  const target = document.getElementById('codexAttachmentItems');
+  if (!panel || !target) return;
+  panel.classList.toggle('hidden', !codexAttachmentManagerOpen);
+  target.innerHTML = '';
+  const visible = codexAttachmentItems.filter((item) => {
+    const mime = String(item.mime_type || item.MIMEType || '');
+    if (codexAttachmentFilter === 'images') return mime.startsWith('image/');
+    if (codexAttachmentFilter === 'documents') return !mime.startsWith('image/');
+    if (codexAttachmentFilter === 'generated') return item.attachmentSource === 'generated';
+    return true;
+  });
+  panel.querySelector('[data-attachment-count]').textContent = `${visible.length} FILES`;
+  panel.querySelectorAll('[data-codex-attachment-filter]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.codexAttachmentFilter === codexAttachmentFilter);
+  });
+  if (!visible.length) return empty(target, 'NO FILES IN THIS FILTER');
+  renderCodexAttachments(target, visible);
+}
+
+function renderCodexAttachmentManager(messages = [], outputs = []) {
+  const uploaded = messages.flatMap((message) => (message.attachments || []).map((attachment) => ({
+    ...attachment,
+    attachmentSource: 'uploaded'
+  })));
+  const generated = outputs.map((attachment) => ({ ...attachment, attachmentSource: 'generated' }));
+  const seen = new Set();
+  codexAttachmentItems = [...uploaded, ...generated].filter((item) => {
+    const key = item.url || `${item.name}:${item.mime_type}:${item.size_bytes}`;
+    if (!item.url || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  paintCodexAttachmentManager();
+}
+
 async function loadCodexSessionMessages(sessionId) {
+  if (sessionId !== activeCodexSessionId) return;
   const messageBox = document.getElementById('codexMessageList');
   if (!messageBox) return;
   empty(messageBox, 'LOADING SESSION MESSAGES');
@@ -479,8 +713,8 @@ async function loadCodexSessionMessages(sessionId) {
     codexApi(`/coding/messages?session_id=${encodeURIComponent(sessionId)}&limit=80`),
     codexApi(`/coding/output-files?session_id=${encodeURIComponent(sessionId)}`).catch(() => ({ files: [] }))
   ]);
-  renderCodexMessages(messageBox, data.messages || []);
-  renderCodexOutputs(messageBox, outputData.files || outputData.output_files || []);
+  renderCodexMessages(messageBox, data.messages || [], outputData.files || outputData.output_files || []);
+  renderCodexAttachmentManager(data.messages || [], outputData.files || outputData.output_files || []);
 }
 
 async function waitCodexChatJob(jobId, sessionId, log) {
@@ -489,80 +723,619 @@ async function waitCodexChatJob(jobId, sessionId, log) {
     await loadCodexSessionMessages(sessionId).catch(() => {});
     const { job } = await api(`/api/codex-chat/jobs/${jobId}`);
     if (job.status === 'done') {
+      updateCodexRuntimeStatus(sessionId, 'idle');
       log.textContent = 'MESSAGE COMPLETE';
       await loadCodexSessionMessages(sessionId);
       return;
     }
     if (job.status === 'failed') {
+      updateCodexRuntimeStatus(sessionId, 'idle');
       log.textContent = job.error || 'CODEX CHAT FAILED';
-      return;
+      throw new Error(job.error || 'CODEX CHAT FAILED');
     }
     log.textContent = `CODEX IS WORKING... ${attempt + 1}`;
   }
   log.textContent = 'CODEX MASIH BERJALAN. Klik REFRESH CHAT untuk cek update.';
 }
 
-function renderCodexChatShell(sessions = [], runtime = null) {
+async function waitCodexRuntimeIdle(sessionId, log) {
+  for (let attempt = 0; attempt < 180; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const runtime = await codexApi(`/coding/runtime/status?session_id=${encodeURIComponent(sessionId)}`).catch(() => null);
+    if (runtime) {
+      updateCodexRuntimeStatus(sessionId, runtime.in_flight ? 'running' : 'idle');
+      if (!runtime.in_flight) {
+        if (log) log.textContent = 'MESSAGE COMPLETE';
+        await loadCodexSessionMessages(sessionId).catch(() => {});
+        return;
+      }
+    }
+    await loadCodexSessionMessages(sessionId).catch(() => {});
+    if (log) log.textContent = `STREAM DISCONNECTED, WAITING EXISTING RUN... ${attempt + 1}`;
+  }
+  throw new Error('Run masih berjalan setelah stream terputus. Klik REFRESH CHAT untuk cek update.');
+}
+
+function codexWsUrl() {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/api/codex/coding/ws`;
+}
+
+function appendLiveAssistantMessage(sessionId, text) {
+  if (sessionId !== activeCodexSessionId) return null;
+  const messageBox = document.getElementById('codexMessageList');
+  if (!messageBox) return null;
+  let live = messageBox.querySelector('[data-live-assistant="1"]');
+  if (!live) {
+    live = document.createElement('article');
+    live.className = 'codex-message assistant live';
+    live.dataset.liveAssistant = '1';
+    live.innerHTML = `
+      <div class="codex-message-head">
+        <strong>Assistant</strong>
+        <small>streaming</small>
+      </div>
+      <p></p>
+    `;
+    messageBox.appendChild(live);
+  }
+  live.querySelector('p').textContent = text;
+  messageBox.scrollTop = messageBox.scrollHeight;
+  return live;
+}
+
+async function streamCodexChat(payload, log) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(codexWsUrl());
+    let liveText = '';
+    let opened = false;
+    let sentToSocket = false;
+    const timeout = window.setTimeout(() => {
+      if (!opened) {
+        try { socket.close(); } catch {}
+        reject(new Error('WebSocket stream timeout'));
+      }
+    }, 5000);
+
+    socket.onopen = () => {
+      opened = true;
+      window.clearTimeout(timeout);
+      log.textContent = 'STREAMING...';
+      socket.send(JSON.stringify({ type: 'send', ...payload }));
+      sentToSocket = true;
+    };
+
+    socket.onmessage = (event) => {
+      let msg = {};
+      try {
+        msg = JSON.parse(String(event.data || '{}'));
+      } catch {
+        return;
+      }
+      const eventType = String(msg.event || '').toLowerCase();
+      if (eventType === 'delta' || eventType === 'assistant_message') {
+        liveText += String(msg.text || '');
+        appendLiveAssistantMessage(payload.session_id, liveText);
+        return;
+      }
+      if (eventType === 'output_files') {
+        loadCodexSessionMessages(payload.session_id).catch(() => {});
+        return;
+      }
+      if (eventType === 'runtime_status') {
+        updateCodexRuntimeStatus(payload.session_id, msg.in_flight ? 'running' : 'idle');
+        log.textContent = msg.in_flight ? 'CODEX IS WORKING...' : 'FINALIZING...';
+        return;
+      }
+      if (eventType === 'done') {
+        updateCodexRuntimeStatus(payload.session_id, 'idle');
+        try { socket.close(); } catch {}
+        resolve(msg);
+        return;
+      }
+      if (eventType === 'error') {
+        try { socket.close(); } catch {}
+        const error = new Error(String(msg.message || 'Streaming failed'));
+        const code = String(msg.code || '');
+        error.accepted = sentToSocket && !['session_busy', 'bad_request'].includes(code);
+        error.busy = code === 'session_busy';
+        reject(error);
+      }
+    };
+
+    socket.onerror = () => {
+      window.clearTimeout(timeout);
+      const error = new Error('WebSocket stream error');
+      error.accepted = sentToSocket;
+      reject(error);
+    };
+  });
+}
+
+function codexQueueFor(sessionId) {
+  if (!codexChatQueues.has(sessionId)) codexChatQueues.set(sessionId, []);
+  return codexChatQueues.get(sessionId);
+}
+
+function codexQueuePreview(entry) {
+  if (entry.preview) return entry.preview;
+  const content = codexMessageText({ role: 'user', content: entry.payload?.content || '' });
+  return content.replace(/\s+/g, ' ').trim() || '[File attachment]';
+}
+
+function renderCodexQueue(sessionId) {
+  const target = document.getElementById('codexChatQueue');
+  if (!target || sessionId !== activeCodexSessionId) return;
+  const queue = codexQueueFor(sessionId);
+  target.classList.toggle('hidden', !queue.length);
+  if (!queue.length) {
+    target.innerHTML = '';
+    return;
+  }
+  target.innerHTML = `
+    <div class="codex-queue-head">
+      <strong>MESSAGE QUEUE</strong>
+      <span>${queue.length} PENDING</span>
+      <button class="cut-button ghost" type="button" data-clear-codex-queue="${escapeHtml(sessionId)}">CLEAR WAITING</button>
+    </div>
+    <div class="codex-queue-items">
+      ${queue.map((entry, index) => `
+        <article class="codex-queue-item ${escapeHtml(entry.status)}">
+          <span class="codex-queue-number">#${index + 1}</span>
+          <div>
+            <strong>${entry.status === 'sending' ? 'SENDING' : entry.status === 'failed' ? 'FAILED' : 'WAITING'}</strong>
+            <p>${escapeHtml(codexQueuePreview(entry))}</p>
+            <small>${Number(entry.attachmentCount ?? entry.payload?.attachments?.length ?? 0) ? `${Number(entry.attachmentCount ?? entry.payload?.attachments?.length)} attachment(s) / ` : ''}${escapeHtml(entry.error || entry.contextNotice || 'Ready to send')}</small>
+          </div>
+          ${entry.status === 'failed' ? `<button class="cut-button ghost" type="button" data-retry-codex-queue="${escapeHtml(entry.id)}">RETRY</button>` : ''}
+          ${entry.status !== 'sending' ? `<button class="cut-button danger" type="button" data-remove-codex-queue="${escapeHtml(entry.id)}">REMOVE</button>` : ''}
+        </article>
+      `).join('')}
+    </div>
+  `;
+}
+
+async function loadPersistentCodexQueue(sessionId) {
+  const data = await api(`/api/codex-chat/queue?sessionId=${encodeURIComponent(sessionId)}`);
+  codexChatQueues.set(sessionId, data.queue || []);
+  renderCodexQueue(sessionId);
+  return data.queue || [];
+}
+
+function startPersistentCodexQueueMonitor(sessionId) {
+  if (codexPersistentQueueMonitorTimer) window.clearInterval(codexPersistentQueueMonitorTimer);
+  codexPersistentQueueMonitorTimer = window.setInterval(async () => {
+    try {
+      const queue = await loadPersistentCodexQueue(sessionId);
+      if (sessionId === activeCodexSessionId) {
+        const runtime = await codexApi(`/coding/runtime/status?session_id=${encodeURIComponent(sessionId)}`).catch(() => null);
+        if (runtime) updateCodexRuntimeStatus(sessionId, runtime.in_flight ? 'running' : 'idle');
+        await loadCodexSessionMessages(sessionId).catch(() => {});
+      }
+      if (!queue.length) {
+        window.clearInterval(codexPersistentQueueMonitorTimer);
+        codexPersistentQueueMonitorTimer = null;
+      }
+    } catch {
+      window.clearInterval(codexPersistentQueueMonitorTimer);
+      codexPersistentQueueMonitorTimer = null;
+    }
+  }, 2500);
+}
+
+function syncCodexQueueMonitor() {
+  const hasWaiting = [...codexChatQueues.values()].some((queue) => queue.some((entry) => entry.status === 'waiting'));
+  if (hasWaiting && !codexQueueMonitorTimer) {
+    codexQueueMonitorTimer = window.setInterval(() => {
+      [...codexChatQueues.keys()].forEach((sessionId) => processCodexQueue(sessionId));
+    }, 3000);
+  } else if (!hasWaiting && codexQueueMonitorTimer) {
+    window.clearInterval(codexQueueMonitorTimer);
+    codexQueueMonitorTimer = null;
+  }
+}
+
+async function codexSessionRunning(sessionId) {
+  const sessions = await codexApi('/coding/sessions');
+  const session = (sessions.sessions || []).find((item) => item.id === sessionId);
+  return Boolean(session && codexRuntimeStatus(session.runtime_status) === 'running');
+}
+
+async function dispatchCodexQueueEntry(sessionId, entry) {
+  const currentLog = () => sessionId === activeCodexSessionId ? document.getElementById('codexChatLog') : null;
+  const log = currentLog() || { textContent: '' };
+  updateCodexRuntimeStatus(sessionId, 'running');
+  if (sessionId === activeCodexSessionId) await loadCodexSessionMessages(sessionId);
+  try {
+    await streamCodexChat(entry.payload, log);
+    if (currentLog()) currentLog().textContent = entry.contextNotice ? `MESSAGE COMPLETE / ${entry.contextNotice}` : 'MESSAGE COMPLETE';
+  } catch (streamErr) {
+    if (streamErr.accepted) {
+      if (currentLog()) currentLog().textContent = 'STREAM LOST AFTER SEND, WAITING EXISTING RUN...';
+      await waitCodexRuntimeIdle(sessionId, currentLog() || log);
+      return;
+    }
+    if (streamErr.busy) throw streamErr;
+    if (currentLog()) currentLog().textContent = `STREAM FAILED (${streamErr.message}), USING BACKGROUND JOB...`;
+    const { job } = await api('/api/codex-chat/send', { method: 'POST', body: JSON.stringify(entry.payload) });
+    await waitCodexChatJob(job.id, sessionId, log);
+    if (entry.contextNotice && currentLog() && currentLog().textContent === 'MESSAGE COMPLETE') {
+      currentLog().textContent = `MESSAGE COMPLETE / ${entry.contextNotice}`;
+    }
+  }
+  if (sessionId === activeCodexSessionId) await loadCodexSessionMessages(sessionId);
+}
+
+async function processCodexQueue(sessionId) {
+  if (codexQueueDispatching.has(sessionId)) return;
+  const queue = codexQueueFor(sessionId);
+  const entry = queue.find((item) => item.status === 'waiting');
+  if (!entry) {
+    syncCodexQueueMonitor();
+    return;
+  }
+  try {
+    if (await codexSessionRunning(sessionId)) {
+      renderCodexQueue(sessionId);
+      syncCodexQueueMonitor();
+      return;
+    }
+  } catch {
+    syncCodexQueueMonitor();
+    return;
+  }
+  codexQueueDispatching.add(sessionId);
+  entry.status = 'sending';
+  renderCodexQueue(sessionId);
+  try {
+    await dispatchCodexQueueEntry(sessionId, entry);
+    queue.splice(queue.indexOf(entry), 1);
+  } catch (err) {
+    entry.status = /already|active|running|in.?flight|busy/i.test(String(err.message || '')) ? 'waiting' : 'failed';
+    entry.error = err.message;
+    const log = sessionId === activeCodexSessionId ? document.getElementById('codexChatLog') : null;
+    if (log) log.textContent = `QUEUE FAILED: ${err.message}`;
+    updateCodexRuntimeStatus(sessionId, 'idle');
+  } finally {
+    codexQueueDispatching.delete(sessionId);
+    renderCodexQueue(sessionId);
+    syncCodexQueueMonitor();
+    if (queue.some((item) => item.status === 'waiting')) window.setTimeout(() => processCodexQueue(sessionId), 250);
+  }
+}
+
+async function enqueueCodexChatMessage(sessionId, payload, contextNotice = '') {
+  try {
+    await api('/api/codex-chat/queue', {
+      method: 'POST',
+      body: JSON.stringify({
+        payload,
+        contextNotice,
+        preview: codexQueuePreview({ payload })
+      })
+    });
+    const queue = await loadPersistentCodexQueue(sessionId);
+    startPersistentCodexQueueMonitor(sessionId);
+    return queue.length;
+  } catch (err) {
+    if (err.status !== 404 && !/Not found|Agent id tidak valid/i.test(err.message)) throw err;
+    const queue = codexQueueFor(sessionId);
+    queue.push({
+      id: window.crypto.randomUUID(),
+      payload,
+      contextNotice,
+      status: 'waiting'
+    });
+    renderCodexQueue(sessionId);
+    syncCodexQueueMonitor();
+    processCodexQueue(sessionId);
+    return queue.length;
+  }
+}
+
+function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundAgentId = '') {
   if (!activeCodexSessionId && sessions[0]?.id) activeCodexSessionId = sessions[0].id;
   const activeSession = sessions.find((session) => session.id === activeCodexSessionId) || sessions[0] || null;
-  if (activeSession?.id) activeCodexSessionId = activeSession.id;
+  if (activeSession?.id) {
+    activeCodexSessionId = activeSession.id;
+    localStorage.setItem('pm-active-codex-session', activeCodexSessionId);
+  }
+  codexCompactMode = activeSession?.id && Object.prototype.hasOwnProperty.call(codexCompactBySession, activeSession.id)
+    ? Boolean(codexCompactBySession[activeSession.id])
+    : true;
+  selectedCodexAgentId = String(boundAgentId || selectedCodexAgentId || '');
+  const activeRuntimeStatus = codexRuntimeStatus(activeSession?.runtime_status);
 
+  const modelOptions = [...new Set(sessions.map((session) => session.model).filter(Boolean))];
+  const filteredSessions = sessions
+    .filter((session) => {
+      const searchText = `${session.title || ''} ${session.id || ''} ${session.work_dir || ''}`.toLowerCase();
+      return (!codexSessionSearch || searchText.includes(codexSessionSearch.toLowerCase())) &&
+        (codexSessionModelFilter === 'all' || session.model === codexSessionModelFilter);
+    })
+    .sort((a, b) => Number(codexPinnedSessions.has(b.id)) - Number(codexPinnedSessions.has(a.id)));
+  revokeCodexPendingPreviews();
   els.codexChat.innerHTML = `
     <aside class="codex-session-list" id="codexSessionList"></aside>
     <section class="codex-chat-main">
       <div class="codex-chat-head">
         <div>
-          <strong>${escapeHtml(activeSession?.title || activeSession?.id || 'No active session')}</strong>
-          <small>${escapeHtml(runtime?.status || runtime?.state || 'runtime ready')} / ${escapeHtml(activeSession?.model || 'gpt-5.3-codex')}</small>
+          <div class="codex-title-row">
+            <strong>${escapeHtml(activeSession?.title || activeSession?.id || 'No active session')}</strong>
+            <div class="codex-runtime-pill ${activeRuntimeStatus}" data-active-codex-runtime="1"><i></i><span>${activeRuntimeStatus.toUpperCase()}</span></div>
+          </div>
+          <small>${escapeHtml(activeSession?.model || 'gpt-5.3-codex')} / ${escapeHtml(activeSession?.sandbox_mode || 'workspace-write')}</small>
         </div>
-        <button class="cut-button ghost" type="button" data-codex-refresh-chat="1">REFRESH CHAT</button>
+        <div class="codex-head-actions">
+          <button class="cut-button danger" type="button" data-codex-stop-run="1" ${activeRuntimeStatus === 'running' ? '' : 'disabled'}>STOP RUN</button>
+          <button class="cut-button ghost" type="button" data-codex-restart-runtime="1">RESTART RUNTIME</button>
+          <button class="cut-button ghost" type="button" data-codex-continue="1">CONTINUE</button>
+          <button class="cut-button ghost" type="button" data-codex-toggle-attachments="1">FILES</button>
+          <label class="codex-compact-toggle">
+            <input type="checkbox" data-codex-compact="1" ${codexCompactMode ? 'checked' : ''} />
+            <span>COMPACT</span>
+          </label>
+          <button class="cut-button ghost" type="button" data-codex-refresh-chat="1">REFRESH CHAT</button>
+        </div>
       </div>
       <div id="codexMessageList" class="codex-message-list"></div>
+      <section id="codexAttachmentManager" class="codex-attachment-manager ${codexAttachmentManagerOpen ? '' : 'hidden'}">
+        <div class="codex-files-head">
+          <strong>SESSION FILES</strong>
+          <span data-attachment-count>0 FILES</span>
+          <button class="cut-button ghost" type="button" data-codex-attachment-filter="all">ALL</button>
+          <button class="cut-button ghost" type="button" data-codex-attachment-filter="images">IMAGES</button>
+          <button class="cut-button ghost" type="button" data-codex-attachment-filter="documents">DOCUMENTS</button>
+          <button class="cut-button ghost" type="button" data-codex-attachment-filter="generated">GENERATED</button>
+        </div>
+        <div id="codexAttachmentItems"></div>
+      </section>
+      <section id="codexChatQueue" class="codex-chat-queue hidden" aria-label="Pending chat messages"></section>
       <form id="codexChatForm" class="codex-chat-form">
-        <textarea name="content" required placeholder="Tulis pesan untuk Codex..."></textarea>
+        <textarea name="content" placeholder="Tulis pesan atau paste file / image untuk Codex..."></textarea>
+        <select name="agentId" aria-label="AI Agent">
+          <option value="">No AI Agent</option>
+          ${agents.map((agent) => `<option value="${agent.id}" ${String(agent.id) === selectedCodexAgentId ? 'selected' : ''}>${escapeHtml(agent.parent_name ? `${agent.parent_name} / ${agent.name}` : agent.name)}</option>`).join('')}
+        </select>
+        <select name="model">
+          ${CODEX_AGENT_MODELS.map((model) => `<option value="${escapeHtml(model)}" ${model === (activeSession?.model || 'gpt-5.3-codex') ? 'selected' : ''}>${escapeHtml(model)}</option>`).join('')}
+        </select>
         <input name="workDir" value="${escapeHtml(activeSession?.work_dir || '~/')}" placeholder="Workdir" />
         <select name="sandboxMode">
-          <option value="write" ${activeSession?.sandbox_mode === 'write' ? 'selected' : ''}>write</option>
-          <option value="read-only" ${activeSession?.sandbox_mode === 'read-only' ? 'selected' : ''}>read-only</option>
-          <option value="danger-full-access" ${activeSession?.sandbox_mode === 'danger-full-access' ? 'selected' : ''}>danger-full-access</option>
+          <option value="workspace-write" ${canonicalSandboxMode(activeSession?.sandbox_mode) === 'workspace-write' ? 'selected' : ''}>workspace-write</option>
+          <option value="full-access" ${canonicalSandboxMode(activeSession?.sandbox_mode) === 'full-access' ? 'selected' : ''}>full-access</option>
         </select>
-        <input name="images" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple />
+        <label class="file-picker">
+          <input name="files" type="file" multiple />
+          <span>ADD FILE</span>
+          <small id="codexFileLabel">Paste or choose files</small>
+        </label>
         <button class="cut-button primary" type="submit" ${activeSession?.id ? '' : 'disabled'}>SEND MESSAGE</button>
+        <div id="codexPendingAttachments" class="pending-attachment-grid hidden" aria-label="Files ready to send"></div>
       </form>
       <pre id="codexChatLog"></pre>
     </section>
   `;
 
   const list = document.getElementById('codexSessionList');
-  if (!sessions.length) {
+  const filters = document.createElement('div');
+  filters.className = 'codex-session-filters';
+  filters.innerHTML = `
+    <input data-codex-session-search="1" value="${escapeHtml(codexSessionSearch)}" placeholder="Search session / workdir" />
+    <select data-codex-session-model="1">
+      <option value="all">All models</option>
+      ${modelOptions.map((model) => `<option value="${escapeHtml(model)}" ${codexSessionModelFilter === model ? 'selected' : ''}>${escapeHtml(model)}</option>`).join('')}
+    </select>
+  `;
+  list.appendChild(filters);
+  filters.querySelector('[data-codex-session-search]').addEventListener('change', (event) => {
+    codexSessionSearch = event.currentTarget.value;
+    renderCodexChatShell(sessions, runtime, agents, selectedCodexAgentId);
+  });
+  filters.querySelector('[data-codex-session-model]').addEventListener('change', (event) => {
+    codexSessionModelFilter = event.currentTarget.value;
+    renderCodexChatShell(sessions, runtime, agents, selectedCodexAgentId);
+  });
+  if (!filteredSessions.length) {
     list.appendChild(infoCard('No Sessions', [{ value: 'Klik NEW CHAT SESSION untuk mulai.' }], 'EMPTY'));
   } else {
-    sessions.forEach((session) => list.appendChild(sessionCard(session)));
+    filteredSessions.forEach((session) => list.appendChild(sessionCard(session)));
+  }
+  renderCodexQueue(activeCodexSessionId);
+  if (activeCodexSessionId) {
+    loadPersistentCodexQueue(activeCodexSessionId)
+      .then((queue) => {
+        if (queue.length) startPersistentCodexQueueMonitor(activeCodexSessionId);
+      })
+      .catch(() => {});
   }
 
   const form = document.getElementById('codexChatForm');
+  const textarea = form.elements.content;
+  const fileInput = form.elements.files;
+  const fileLabel = document.getElementById('codexFileLabel');
+  const pendingPreview = document.getElementById('codexPendingAttachments');
+  const composerSessionId = activeSession?.id || activeCodexSessionId;
+  let pendingAttachments = [];
+  let preferenceSaveTimer = null;
+  let preferenceSaveVersion = 0;
+  const renderPendingAttachments = () => {
+    revokeCodexPendingPreviews();
+    pendingPreview.innerHTML = '';
+    pendingPreview.classList.toggle('hidden', !pendingAttachments.length);
+    pendingAttachments.forEach((file, index) => {
+      const card = document.createElement('article');
+      card.className = 'pending-attachment';
+      const isImage = String(file.type || '').startsWith('image/');
+      let visual = '<div class="pending-file-icon">FILE</div>';
+      if (isImage) {
+        const objectUrl = URL.createObjectURL(file);
+        codexPendingPreviewUrls.push(objectUrl);
+        visual = `<img src="${escapeHtml(objectUrl)}" alt="${escapeHtml(file.name || 'pasted image')}" />`;
+      }
+      card.innerHTML = `
+        ${visual}
+        <div class="pending-attachment-info">
+          <strong>${escapeHtml(file.name || 'clipboard-file')}</strong>
+          <small>${escapeHtml(file.type || 'file')} / ${formatBytes(file.size)}</small>
+        </div>
+        <button class="pending-remove" type="button" data-remove-pending-attachment="${index}" aria-label="Remove ${escapeHtml(file.name || 'file')}">X</button>
+      `;
+      pendingPreview.appendChild(card);
+    });
+  };
+  const updateAttachmentLabel = () => {
+    if (!pendingAttachments.length) {
+      fileLabel.textContent = 'Paste or choose files';
+    } else {
+      fileLabel.textContent = `${pendingAttachments.length} file(s): ${pendingAttachments.map((file) => file.name || 'clipboard').join(', ')}`;
+    }
+    renderPendingAttachments();
+  };
+  const addAttachments = (files) => {
+    [...files].forEach((file) => {
+      const key = `${file.name}:${file.size}:${file.lastModified}`;
+      const exists = pendingAttachments.some((item) => `${item.name}:${item.size}:${item.lastModified}` === key);
+      if (!exists && pendingAttachments.length < 4) pendingAttachments.push(file);
+    });
+    updateAttachmentLabel();
+  };
+  const saveSessionPreferences = async () => {
+    if (!composerSessionId) return;
+    const version = ++preferenceSaveVersion;
+    const log = document.getElementById('codexChatLog');
+    const agentId = form.elements.agentId.value;
+    selectedCodexAgentId = agentId;
+    if (agentId) codexUnboundAgentSessions.delete(composerSessionId);
+    else codexUnboundAgentSessions.add(composerSessionId);
+    localStorage.setItem('pm-codex-unbound-agent-sessions', JSON.stringify([...codexUnboundAgentSessions]));
+    try {
+      let agentBindingPendingReload = false;
+      await Promise.all([
+        codexApi('/coding/sessions', {
+          method: 'PUT',
+          body: JSON.stringify({
+            session_id: composerSessionId,
+            title: '',
+            model: form.elements.model.value,
+            work_dir: form.elements.workDir.value || '~/',
+            sandbox_mode: canonicalSandboxMode(form.elements.sandboxMode.value)
+          })
+        }),
+        api('/api/ai-agents/session-selection', {
+          method: 'PUT',
+          body: JSON.stringify({ sessionId: composerSessionId, agentId: agentId || null })
+        }).catch((err) => {
+          if (err.status === 404 || /Agent id tidak valid/i.test(err.message)) {
+            if (agentId) {
+              return api('/api/ai-agents/apply', {
+                method: 'POST',
+                body: JSON.stringify({ sessionId: composerSessionId, agentId, content: '' })
+              });
+            }
+            agentBindingPendingReload = true;
+            return null;
+          }
+          throw err;
+        })
+      ]);
+      if (version === preferenceSaveVersion && log) {
+        log.textContent = agentBindingPendingReload
+          ? 'SESSION SETTINGS SAVED / AGENT BINDING PENDING SERVICE RELOAD'
+          : 'SESSION SETTINGS SAVED';
+      }
+    } catch (err) {
+      if (version === preferenceSaveVersion && log) log.textContent = `SETTINGS SAVE FAILED: ${err.message}`;
+    }
+  };
+  const scheduleSessionPreferencesSave = (delay = 0) => {
+    window.clearTimeout(preferenceSaveTimer);
+    preferenceSaveTimer = window.setTimeout(saveSessionPreferences, delay);
+  };
+  pendingPreview.addEventListener('click', (event) => {
+    const removeButton = event.target.closest('[data-remove-pending-attachment]');
+    if (!removeButton) return;
+    pendingAttachments.splice(Number(removeButton.dataset.removePendingAttachment), 1);
+    fileInput.value = '';
+    updateAttachmentLabel();
+  });
+  form.elements.agentId.addEventListener('change', () => {
+    selectedCodexAgentId = form.elements.agentId.value;
+    const agent = agents.find((item) => String(item.id) === selectedCodexAgentId);
+    if (agent) {
+      form.elements.model.value = agent.default_model || form.elements.model.value;
+      form.elements.workDir.value = agent.default_work_dir || '~/';
+      form.elements.sandboxMode.value = canonicalSandboxMode(agent.default_sandbox_mode);
+    }
+    scheduleSessionPreferencesSave();
+  });
+  form.elements.model.addEventListener('change', () => scheduleSessionPreferencesSave());
+  form.elements.sandboxMode.addEventListener('change', () => scheduleSessionPreferencesSave());
+  form.elements.workDir.addEventListener('input', () => scheduleSessionPreferencesSave(450));
+  form.elements.workDir.addEventListener('change', () => scheduleSessionPreferencesSave());
+  fileInput.addEventListener('change', () => {
+    addAttachments(fileInput.files || []);
+  });
+  textarea.addEventListener('paste', (event) => {
+    const clipboardFiles = [...(event.clipboardData?.files || [])];
+    if (!clipboardFiles.length) return;
+    event.preventDefault();
+    addAttachments(clipboardFiles);
+  });
+  textarea.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const log = document.getElementById('codexChatLog');
-    setFormBusy(form, true, 'PREPARING...');
+    const formData = new FormData(form);
     try {
-      const payload = Object.fromEntries(new FormData(form).entries());
+      let contextNotice = '';
+      const payload = Object.fromEntries(formData.entries());
+      if (!String(payload.content || '').trim() && !pendingAttachments.length) {
+        throw new Error('Pesan atau file wajib diisi');
+      }
       payload.session_id = activeCodexSessionId;
-      payload.model = activeSession?.model || 'gpt-5.3-codex';
+      payload.model = payload.model || activeSession?.model || 'gpt-5.3-codex';
       payload.work_dir = payload.workDir || activeSession?.work_dir || '~/';
-      payload.sandbox_mode = payload.sandboxMode || activeSession?.sandbox_mode || 'write';
-      payload.attachments = await readImageAttachments(form.elements.images.files || []);
+      payload.sandbox_mode = canonicalSandboxMode(payload.sandboxMode || activeSession?.sandbox_mode);
+      setFormBusy(form, true, 'PREPARING...');
+      payload.attachments = await readChatAttachments(pendingAttachments);
       delete payload.workDir;
       delete payload.sandboxMode;
-      delete payload.images;
-      setFormBusy(form, true, 'SENDING...');
-      log.textContent = 'QUEUEING MESSAGE...';
-      const { job } = await api('/api/codex-chat/send', { method: 'POST', body: JSON.stringify(payload) });
+      delete payload.files;
+      const contextResult = await api('/api/project-context/resolve', {
+        method: 'POST',
+        body: JSON.stringify({ content: payload.content })
+      });
+      payload.content = contextResult.content;
+      if (contextResult.contexts?.length) {
+        contextNotice = `CONTEXT: ${contextResult.contexts.map((item) => `[[${item.code}]]`).join(', ')}`;
+      }
+      if (payload.agentId) {
+        const applied = await api('/api/ai-agents/apply', {
+          method: 'POST',
+          body: JSON.stringify({
+            agentId: payload.agentId,
+            content: payload.content,
+            sessionId: activeCodexSessionId
+          })
+        });
+        payload.content = applied.content;
+      }
+      delete payload.agentId;
+      setFormBusy(form, true, 'QUEUEING...');
       form.elements.content.value = '';
-      form.elements.images.value = '';
-      log.textContent = 'MESSAGE QUEUED. CODEX IS WORKING...';
-      await loadCodexSessionMessages(activeCodexSessionId);
-      await waitCodexChatJob(job.id, activeCodexSessionId, log);
+      fileInput.value = '';
+      pendingAttachments = [];
+      updateAttachmentLabel();
+      const queueLength = await enqueueCodexChatMessage(activeCodexSessionId, payload, contextNotice);
+      log.textContent = queueLength > 1 || activeRuntimeStatus === 'running'
+        ? `MESSAGE ADDED TO QUEUE / POSITION ${queueLength}`
+        : 'MESSAGE QUEUED FOR SEND';
     } catch (err) {
       log.textContent = err.message;
     } finally {
@@ -598,14 +1371,76 @@ async function loadCodexAccount() {
   }
 }
 
+function resetAiAgentForm() {
+  els.aiAgentForm.reset();
+  els.aiAgentForm.elements.id.value = '';
+  els.aiAgentForm.elements.defaultModel.value = 'gpt-5.5';
+  els.aiAgentForm.elements.defaultWorkDir.value = '~/';
+  els.aiAgentForm.elements.defaultSandboxMode.value = 'workspace-write';
+  els.aiAgentForm.elements.isActive.checked = true;
+  els.aiAgentFormTitle.textContent = 'NEW AI AGENT';
+  els.aiAgentSubmitBtn.textContent = 'CREATE AGENT';
+  els.aiAgentCancelBtn.classList.add('hidden');
+}
+
+function aiAgentCard(agent, children) {
+  const card = document.createElement('article');
+  card.className = `data-card agent-card ${Number(agent.is_active) ? '' : 'agent-disabled'}`;
+  card.innerHTML = `
+    <div class="card-head">
+      <strong>${escapeHtml(agent.name)}</strong>
+      <span class="badge">${Number(agent.is_active) ? 'ACTIVE' : 'DISABLED'}</span>
+    </div>
+    <p>${escapeHtml(agent.description || 'No description')}</p>
+    <div class="agent-config">
+      <code>${escapeHtml(agent.default_model)}</code>
+      <code>${escapeHtml(agent.default_sandbox_mode)}</code>
+      <code>${escapeHtml(agent.default_work_dir)}</code>
+    </div>
+    <small>${escapeHtml(agent.parent_name ? `Parent: ${agent.parent_name}` : 'Root Agent')}</small>
+    ${children.length ? `<div class="agent-children"><span>SUB-AGENTS</span>${children.map((child) => `<strong>${escapeHtml(child.name)}</strong>`).join('')}</div>` : ''}
+  `;
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  actions.append(
+    actionButton('EDIT', 'cut-button ghost', { editAgent: agent.id }),
+    actionButton('DELETE', 'cut-button danger', { deleteAgent: agent.id, agentName: agent.name })
+  );
+  card.appendChild(actions);
+  return card;
+}
+
+async function loadAiAgents() {
+  empty(els.aiAgents, 'LOADING AI AGENTS');
+  const { agents } = await api('/api/ai-agents?all=1');
+  aiAgentCache = agents || [];
+  els.aiAgents.innerHTML = '';
+  els.aiAgentParentSelect.innerHTML = '<option value="">No parent / root agent</option>';
+  aiAgentCache.forEach((agent) => option(els.aiAgentParentSelect, agent.id, agent.name));
+  if (!aiAgentCache.length) return empty(els.aiAgents, 'NO AI AGENTS');
+  const roots = aiAgentCache.filter((agent) => !agent.parent_agent_id);
+  const orphanChildren = aiAgentCache.filter((agent) => agent.parent_agent_id && !aiAgentCache.some((parent) => Number(parent.id) === Number(agent.parent_agent_id)));
+  [...roots, ...orphanChildren].forEach((agent) => {
+    const children = aiAgentCache.filter((child) => Number(child.parent_agent_id) === Number(agent.id));
+    els.aiAgents.appendChild(aiAgentCard(agent, children));
+    children.forEach((child) => els.aiAgents.appendChild(aiAgentCard(child, [])));
+  });
+}
+
 async function loadCodexChat() {
   empty(els.codexChat, 'LOADING CODEX CHAT');
   try {
-    const [sessions, runtime] = await Promise.all([
-      codexApi('/coding/sessions'),
-      codexApi('/coding/runtime/status').catch(() => null)
-    ]);
-    renderCodexChatShell(sessions.sessions || [], runtime);
+    const sessions = await codexApi('/coding/sessions');
+    const chatSessions = sessions.sessions || [];
+    if (!activeCodexSessionId && chatSessions[0]?.id) activeCodexSessionId = chatSessions[0].id;
+    const agentData = await api(`/api/ai-agents?sessionId=${encodeURIComponent(activeCodexSessionId || '')}`);
+    if (!preserveCodexAgentSelection) {
+      selectedCodexAgentId = codexUnboundAgentSessions.has(activeCodexSessionId)
+        ? ''
+        : String(agentData.selectedAgentId || '');
+    }
+    preserveCodexAgentSelection = false;
+    renderCodexChatShell(chatSessions, null, agentData.agents || [], selectedCodexAgentId);
   } catch (err) {
     renderCodexError(els.codexChat, err);
   }
@@ -750,6 +1585,11 @@ function projectCard(project) {
       </div>
       <span class="badge">${escapeHtml(project.state)}</span>
     </div>
+    <div class="context-code-row">
+      <span>AI CONTEXT</span>
+      <code>[[${escapeHtml(project.contextCode || project.name)}]]</code>
+      <button class="cut-button ghost context-copy" type="button" data-copy-context="${escapeHtml(project.contextCode || project.name)}">COPY</button>
+    </div>
     <div class="project-meta">
       <div><span>Image</span><p>${escapeHtml(project.image)}</p></div>
       <div><span>Domains</span><p>${escapeHtml(domains)}</p></div>
@@ -790,7 +1630,7 @@ function projectCard(project) {
   const tools = document.createElement('div');
   tools.className = 'tools-panel hidden';
   tools.dataset.toolsPanel = project.id;
-  ['shell', 'inspect', 'stats', 'compose'].forEach((tool) => {
+  ['shell', 'inspect', 'stats', 'compose', 'git'].forEach((tool) => {
     tools.appendChild(actionButton(tool.toUpperCase(), 'icon-action tool-button', {
       tool,
       projectId: project.id,
@@ -818,6 +1658,11 @@ function nonDockerCard(project) {
         <small>Non-Docker / manual entry</small>
       </div>
       <span class="badge">${escapeHtml(project.status || 'unknown')}</span>
+    </div>
+    <div class="context-code-row">
+      <span>AI CONTEXT</span>
+      <code>[[${escapeHtml(project.contextCode || `project-${project.id}`)}]]</code>
+      <button class="cut-button ghost context-copy" type="button" data-copy-context="${escapeHtml(project.contextCode || `project-${project.id}`)}">COPY</button>
     </div>
     <div class="project-meta">
       <div><span>Domains</span><p>${escapeHtml(domains)}</p></div>
@@ -928,6 +1773,14 @@ function openToolModal(title, body) {
 }
 
 function closeToolModal() {
+  if (terminalPollTimer) {
+    clearInterval(terminalPollTimer);
+    terminalPollTimer = null;
+  }
+  if (activeTerminalSessionId) {
+    api(`/api/terminal-sessions/${activeTerminalSessionId}`, { method: 'DELETE' }).catch(() => {});
+    activeTerminalSessionId = '';
+  }
   els.toolModal.classList.add('hidden');
   els.toolModalBody.innerHTML = '';
 }
@@ -961,30 +1814,93 @@ async function openStats(projectId, name) {
   }
 }
 
-function openShell(projectId, name) {
+async function openShell(projectId, name) {
   const wrap = document.createElement('div');
   wrap.innerHTML = `
+    <div class="terminal-session-bar">
+      <span>Interactive shell</span>
+      <button class="cut-button danger" type="button" data-terminal-interrupt="1">CTRL+C</button>
+    </div>
+    <pre class="terminal tool-output interactive-terminal">STARTING TERMINAL...</pre>
     <form class="stack" id="shellForm">
-      <label>Command</label>
-      <input name="command" value="pwd && ls -la" />
-      <button class="cut-button primary" type="submit">RUN COMMAND</button>
+      <label>Terminal Input</label>
+      <input name="command" autocomplete="off" placeholder="Type a command and press Enter" />
+      <div class="terminal-presets">
+        <button class="cut-button ghost" type="button" data-shell-preset="pwd && ls -la">LS</button>
+        <button class="cut-button ghost" type="button" data-shell-preset="ps aux | head -30">PS</button>
+        <button class="cut-button ghost" type="button" data-shell-preset="env | sort">ENV</button>
+        <button class="cut-button ghost" type="button" data-shell-preset="df -h && free -m">DISK/MEM</button>
+      </div>
+      <select name="history" class="shell-history"><option value="">Command history</option></select>
+      <button class="cut-button primary" type="submit">SEND INPUT</button>
     </form>
   `;
-  const out = outputBlock('');
-  wrap.appendChild(out);
   openToolModal(`SHELL ${name}`, wrap);
+  const out = wrap.querySelector('.interactive-terminal');
+  const historyKey = `pm-shell-history:${projectId}`;
+  const historySelect = wrap.querySelector('[name="history"]');
+  const commandInput = wrap.querySelector('[name="command"]');
+  const renderHistory = () => {
+    const items = JSON.parse(localStorage.getItem(historyKey) || '[]');
+    historySelect.innerHTML = '<option value="">Command history</option>';
+    items.forEach((cmd) => option(historySelect, cmd, cmd));
+  };
+  renderHistory();
+  wrap.querySelectorAll('[data-shell-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      commandInput.value = btn.dataset.shellPreset;
+      commandInput.focus();
+    });
+  });
+  historySelect.addEventListener('change', () => {
+    if (historySelect.value) commandInput.value = historySelect.value;
+  });
+  try {
+    const { session } = await api(`/api/projects/${projectId}/terminal`, { method: 'POST', body: '{}' });
+    activeTerminalSessionId = session.id;
+    const poll = async () => {
+      if (!activeTerminalSessionId) return;
+      try {
+        const result = await api(`/api/terminal-sessions/${activeTerminalSessionId}`);
+        out.textContent = result.session.output || 'Terminal connected.';
+        out.scrollTop = out.scrollHeight;
+        if (result.session.status !== 'running' && result.session.status !== 'closing') {
+          clearInterval(terminalPollTimer);
+          terminalPollTimer = null;
+        }
+      } catch (err) {
+        out.textContent = err.message;
+      }
+    };
+    await poll();
+    terminalPollTimer = setInterval(poll, 700);
+  } catch (err) {
+    out.textContent = err.message;
+    wrap.querySelector('form button[type="submit"]').disabled = true;
+  }
+  wrap.querySelector('[data-terminal-interrupt]').addEventListener('click', async () => {
+    if (!activeTerminalSessionId) return;
+    await api(`/api/terminal-sessions/${activeTerminalSessionId}/input`, {
+      method: 'POST',
+      body: JSON.stringify({ input: '\u0003' })
+    });
+  });
   wrap.querySelector('form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.currentTarget;
     const payload = Object.fromEntries(new FormData(form).entries());
-    setFormBusy(form, true, 'RUNNING...');
+    if (!payload.command || !activeTerminalSessionId) return;
+    setFormBusy(form, true, 'SENDING...');
     try {
-      out.textContent = 'RUNNING...';
-      const data = await api(`/api/projects/${projectId}/exec`, {
+      await api(`/api/terminal-sessions/${activeTerminalSessionId}/input`, {
         method: 'POST',
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ input: `${payload.command}\n` })
       });
-      out.textContent = data.output || 'Command finished with no output.';
+      const current = JSON.parse(localStorage.getItem(historyKey) || '[]').filter((cmd) => cmd !== payload.command);
+      localStorage.setItem(historyKey, JSON.stringify([payload.command, ...current].slice(0, 12)));
+      renderHistory();
+      commandInput.value = '';
+      commandInput.focus();
     } catch (err) {
       out.textContent = err.message;
     } finally {
@@ -1033,6 +1949,75 @@ async function openCompose(projectId, name) {
       out.textContent = err.message;
     } finally {
       setFormBusy(form, false);
+    }
+  });
+}
+
+function fillGitPanel(wrap, data) {
+  if (!data.isRepo) {
+    wrap.innerHTML = `<div class="empty">SOURCE IS NOT A GIT REPOSITORY<br>${escapeHtml(data.sourcePath || '')}</div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <div class="git-summary">
+      <div><span>Repository</span><p>${escapeHtml(data.remote || 'No origin remote')}</p></div>
+      <div><span>Branch</span><code>${escapeHtml(data.branch)}</code></div>
+      <div><span>Commit</span><code>${escapeHtml(data.commitSha || '-')}</code></div>
+      <div><span>Working Tree</span><strong class="${data.dirty ? 'git-dirty' : 'git-clean'}">${data.dirty ? 'DIRTY' : 'CLEAN'}</strong></div>
+      <div class="git-wide"><span>Last Commit</span><p>${escapeHtml(data.lastCommit || '-')}</p></div>
+      <div class="git-wide"><span>Source</span><p>${escapeHtml(data.sourcePath)}</p></div>
+    </div>
+    <div class="actions git-actions">
+      <button class="cut-button ghost" type="button" data-git-action="refresh">REFRESH</button>
+      <button class="cut-button primary" type="button" data-git-action="pull">PULL FF-ONLY</button>
+      <button class="cut-button danger" type="button" data-git-action="deploy">DEPLOY COMPOSE</button>
+    </div>
+    <pre class="terminal tool-output git-output">${escapeHtml(data.changedFiles?.length ? data.changedFiles.join('\n') : 'Working tree clean.')}</pre>
+    <section class="git-history">
+      <h4>DEPLOY HISTORY</h4>
+      ${data.history?.length ? data.history.map((entry) => `
+        <article>
+          <strong>${escapeHtml(entry.action)}</strong>
+          <code>${escapeHtml(entry.commitSha || '-')}</code>
+          <span>${escapeHtml(entry.branch || '-')} / ${escapeHtml(entry.createdAt)}</span>
+          <p>${escapeHtml(entry.detail || '-')}</p>
+        </article>
+      `).join('') : '<div class="empty">NO DEPLOY HISTORY</div>'}
+    </section>
+  `;
+}
+
+async function openGit(projectId, name) {
+  const wrap = document.createElement('div');
+  wrap.className = 'git-panel';
+  wrap.innerHTML = '<div class="empty">LOADING GIT STATUS...</div>';
+  openToolModal(`GIT ${name}`, wrap);
+  const refresh = async () => {
+    try {
+      const data = await api(`/api/projects/${projectId}/git`);
+      fillGitPanel(wrap, data);
+    } catch (err) {
+      wrap.innerHTML = `<pre class="terminal tool-output">${escapeHtml(err.message)}</pre>`;
+    }
+  };
+  await refresh();
+  wrap.addEventListener('click', async (event) => {
+    const actionButtonElement = event.target.closest('[data-git-action]');
+    if (!actionButtonElement) return;
+    const action = actionButtonElement.dataset.gitAction;
+    if (action === 'refresh') return refresh();
+    if (action === 'deploy' && !window.confirm(`Deploy current compose stack for "${name}"?`)) return;
+    actionButtonElement.disabled = true;
+    const output = wrap.querySelector('.git-output');
+    if (output) output.textContent = action === 'pull' ? 'PULLING FROM ORIGIN...' : 'DEPLOYING COMPOSE STACK...';
+    try {
+      const result = await api(`/api/projects/${projectId}/git/${action}`, { method: 'POST', body: '{}' });
+      fillGitPanel(wrap, result.git);
+      const refreshedOutput = wrap.querySelector('.git-output');
+      if (refreshedOutput) refreshedOutput.textContent = result.output || `${action.toUpperCase()} complete.`;
+    } catch (err) {
+      if (output) output.textContent = err.message;
+      actionButtonElement.disabled = false;
     }
   });
 }
@@ -1209,6 +2194,14 @@ async function loadSettings() {
   empty(els.settings, 'LOADING SETTINGS');
   const { settings } = await api('/api/settings');
   els.settings.innerHTML = '';
+  const backupCard = infoCard('Backup & Restore', [
+    { value: 'Export Project Manager database, or restore a previous JSON backup.' }
+  ], 'BACKUP');
+  backupCard.append(
+    actionButton('BACKUP', 'cut-button primary', { backupPm: '1' }),
+    actionButton('RESTORE', 'cut-button ghost', { restorePm: '1' })
+  );
+  els.settings.appendChild(backupCard);
   Object.entries(settings).forEach(([key, value]) => {
     els.settings.appendChild(infoCard(key, [{ value: text(value), code: true }], 'CFG'));
   });
@@ -1222,6 +2215,7 @@ const loaders = {
   images: loadImages,
   networks: loadNetworks,
   volumes: loadVolumes,
+  aiAgents: loadAiAgents,
   codexAccount: loadCodexAccount,
   codexChat: loadCodexChat,
   codexSettings: loadCodexSettings,
@@ -1305,16 +2299,37 @@ els.codexNewSessionBtn.addEventListener('click', async () => {
   els.codexNewSessionBtn.disabled = true;
   els.codexNewSessionBtn.textContent = 'CREATING...';
   try {
+    const currentComposer = document.getElementById('codexChatForm');
     const data = await codexApi('/coding/sessions', {
       method: 'POST',
       body: JSON.stringify({
         title: '',
-        model: 'gpt-5.3-codex',
-        work_dir: '~/',
-        sandbox_mode: 'write'
+        model: currentComposer?.elements.model.value || 'gpt-5.3-codex',
+        work_dir: currentComposer?.elements.workDir.value || '~/',
+        sandbox_mode: canonicalSandboxMode(currentComposer?.elements.sandboxMode.value)
       })
     });
     activeCodexSessionId = data.session?.id || '';
+    localStorage.setItem('pm-active-codex-session', activeCodexSessionId);
+    selectedCodexAgentId = currentComposer?.elements.agentId.value || '';
+    if (selectedCodexAgentId) codexUnboundAgentSessions.delete(activeCodexSessionId);
+    else codexUnboundAgentSessions.add(activeCodexSessionId);
+    localStorage.setItem('pm-codex-unbound-agent-sessions', JSON.stringify([...codexUnboundAgentSessions]));
+    if (activeCodexSessionId && selectedCodexAgentId) {
+      await api('/api/ai-agents/session-selection', {
+        method: 'PUT',
+        body: JSON.stringify({ sessionId: activeCodexSessionId, agentId: selectedCodexAgentId })
+      }).catch((err) => {
+        if (err.status === 404 || /Agent id tidak valid/i.test(err.message)) {
+          return api('/api/ai-agents/apply', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId: activeCodexSessionId, agentId: selectedCodexAgentId, content: '' })
+          });
+        }
+        throw err;
+      });
+    }
+    preserveCodexAgentSelection = true;
     await loadCodexChat();
   } catch (err) {
     renderCodexError(els.codexChat, err);
@@ -1325,6 +2340,114 @@ els.codexNewSessionBtn.addEventListener('click', async () => {
 });
 
 document.addEventListener('click', async (e) => {
+  const removeQueueBtn = e.target.closest('button[data-remove-codex-queue]');
+  if (removeQueueBtn) {
+    const queue = codexQueueFor(activeCodexSessionId);
+    const index = queue.findIndex((entry) => entry.id === removeQueueBtn.dataset.removeCodexQueue && entry.status !== 'sending');
+    if (index >= 0 && !queue[index].payload) {
+      await api(`/api/codex-chat/queue/${queue[index].id}`, { method: 'DELETE' });
+      await loadPersistentCodexQueue(activeCodexSessionId);
+      return;
+    }
+    if (index >= 0) queue.splice(index, 1);
+    renderCodexQueue(activeCodexSessionId);
+    syncCodexQueueMonitor();
+    return;
+  }
+
+  const retryQueueBtn = e.target.closest('button[data-retry-codex-queue]');
+  if (retryQueueBtn) {
+    const entry = codexQueueFor(activeCodexSessionId).find((item) => item.id === retryQueueBtn.dataset.retryCodexQueue);
+    if (entry) {
+      if (!entry.payload) {
+        await api(`/api/codex-chat/queue/${entry.id}/retry`, { method: 'POST', body: '{}' });
+        await loadPersistentCodexQueue(activeCodexSessionId);
+        startPersistentCodexQueueMonitor(activeCodexSessionId);
+        return;
+      }
+      entry.status = 'waiting';
+      entry.error = '';
+      renderCodexQueue(activeCodexSessionId);
+      syncCodexQueueMonitor();
+      processCodexQueue(activeCodexSessionId);
+    }
+    return;
+  }
+
+  const clearQueueBtn = e.target.closest('button[data-clear-codex-queue]');
+  if (clearQueueBtn) {
+    const queue = codexQueueFor(clearQueueBtn.dataset.clearCodexQueue);
+    if (queue.some((entry) => !entry.payload)) {
+      await api(`/api/codex-chat/queue?sessionId=${encodeURIComponent(clearQueueBtn.dataset.clearCodexQueue)}`, { method: 'DELETE' });
+      await loadPersistentCodexQueue(clearQueueBtn.dataset.clearCodexQueue);
+      return;
+    }
+    codexChatQueues.set(clearQueueBtn.dataset.clearCodexQueue, queue.filter((entry) => entry.status === 'sending'));
+    renderCodexQueue(activeCodexSessionId);
+    syncCodexQueueMonitor();
+    return;
+  }
+
+  const copyContextBtn = e.target.closest('button[data-copy-context]');
+  if (copyContextBtn) {
+    const value = `[[${copyContextBtn.dataset.copyContext}]]`;
+    try {
+      await navigator.clipboard.writeText(value);
+      const original = copyContextBtn.textContent;
+      copyContextBtn.textContent = 'COPIED';
+      window.setTimeout(() => { copyContextBtn.textContent = original; }, 900);
+    } catch {
+      window.prompt('Copy project context code', value);
+    }
+    return;
+  }
+
+  const backupBtn = e.target.closest('button[data-backup-pm]');
+  if (backupBtn) {
+    const backup = await api('/api/backup');
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `project-manager-backup-${new Date().toISOString().replaceAll(':', '-')}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    return;
+  }
+
+  const restoreBtn = e.target.closest('button[data-restore-pm]');
+  if (restoreBtn) {
+    els.restoreBackupInput.value = '';
+    els.restoreBackupInput.click();
+    return;
+  }
+
+  const codexAccountBtn = e.target.closest('button[data-codex-account-action]');
+  if (codexAccountBtn) {
+    const accountId = codexAccountBtn.dataset.accountId;
+    const action = codexAccountBtn.dataset.codexAccountAction;
+    const endpoint = action === 'use-api'
+      ? '/account/use-api'
+      : action === 'use-cli'
+        ? '/account/use-cli'
+        : '/usage/refresh';
+    const payload = action === 'refresh'
+      ? { selector: accountId, all: false, source: 'manual' }
+      : { selector: accountId };
+    codexAccountBtn.disabled = true;
+    const original = codexAccountBtn.innerHTML;
+    codexAccountBtn.textContent = action === 'refresh' ? 'REFRESHING...' : 'SWITCHING...';
+    try {
+      await codexApi(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      await loadCodexAccount();
+    } catch (err) {
+      window.alert(err.message);
+      codexAccountBtn.disabled = false;
+      codexAccountBtn.innerHTML = original;
+    }
+    return;
+  }
+
   const clearCodexBtn = e.target.closest('button[data-codex-clear]');
   if (clearCodexBtn) {
     const mode = clearCodexBtn.dataset.codexClear;
@@ -1347,6 +2470,52 @@ document.addEventListener('click', async (e) => {
   const codexSessionBtn = e.target.closest('button[data-codex-session]');
   if (codexSessionBtn) {
     activeCodexSessionId = codexSessionBtn.dataset.codexSession;
+    localStorage.setItem('pm-active-codex-session', activeCodexSessionId);
+    preserveCodexAgentSelection = false;
+    await loadCodexChat();
+    return;
+  }
+
+  const renameSessionBtn = e.target.closest('button[data-codex-rename-session]');
+  if (renameSessionBtn) {
+    const id = renameSessionBtn.dataset.codexRenameSession;
+    const title = window.prompt('Rename session', renameSessionBtn.dataset.sessionTitle || '');
+    if (title === null) return;
+    await codexApi('/coding/sessions', {
+      method: 'PUT',
+      body: JSON.stringify({
+        session_id: id,
+        title,
+        model: '',
+        work_dir: '',
+        sandbox_mode: ''
+      })
+    });
+    await loadCodexChat();
+    return;
+  }
+
+  const pinSessionBtn = e.target.closest('button[data-codex-pin-session]');
+  if (pinSessionBtn) {
+    const id = pinSessionBtn.dataset.codexPinSession;
+    if (codexPinnedSessions.has(id)) codexPinnedSessions.delete(id);
+    else codexPinnedSessions.add(id);
+    localStorage.setItem('pm-codex-pinned-sessions', JSON.stringify([...codexPinnedSessions]));
+    await loadCodexChat();
+    return;
+  }
+
+  const deleteSessionBtn = e.target.closest('button[data-codex-delete-session]');
+  if (deleteSessionBtn) {
+    const id = deleteSessionBtn.dataset.codexDeleteSession;
+    if (!window.confirm('Delete this Codex chat session?')) return;
+    await codexApi(`/coding/sessions?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+    codexUnboundAgentSessions.delete(id);
+    localStorage.setItem('pm-codex-unbound-agent-sessions', JSON.stringify([...codexUnboundAgentSessions]));
+    if (activeCodexSessionId === id) {
+      activeCodexSessionId = '';
+      localStorage.removeItem('pm-active-codex-session');
+    }
     await loadCodexChat();
     return;
   }
@@ -1354,6 +2523,78 @@ document.addEventListener('click', async (e) => {
   const refreshCodexChatBtn = e.target.closest('button[data-codex-refresh-chat]');
   if (refreshCodexChatBtn) {
     await loadCodexChat();
+    return;
+  }
+
+  const toggleCodexAttachmentsBtn = e.target.closest('button[data-codex-toggle-attachments]');
+  if (toggleCodexAttachmentsBtn) {
+    codexAttachmentManagerOpen = !codexAttachmentManagerOpen;
+    const panel = document.getElementById('codexAttachmentManager');
+    if (panel) panel.classList.toggle('hidden', !codexAttachmentManagerOpen);
+    return;
+  }
+
+  const filterCodexAttachmentsBtn = e.target.closest('button[data-codex-attachment-filter]');
+  if (filterCodexAttachmentsBtn) {
+    codexAttachmentFilter = filterCodexAttachmentsBtn.dataset.codexAttachmentFilter;
+    paintCodexAttachmentManager();
+    return;
+  }
+
+  const stopCodexRunBtn = e.target.closest('button[data-codex-stop-run]');
+  if (stopCodexRunBtn) {
+    stopCodexRunBtn.disabled = true;
+    const log = document.getElementById('codexChatLog');
+    try {
+      const result = await codexApi('/coding/stop', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: activeCodexSessionId })
+      });
+      if (log) log.textContent = result.stopped ? 'STOP REQUESTED' : 'SESSION IS NOT RUNNING';
+      await loadCodexChat();
+    } catch (err) {
+      if (log) log.textContent = `STOP FAILED: ${err.message}`;
+      stopCodexRunBtn.disabled = false;
+    }
+    return;
+  }
+
+  const restartCodexRuntimeBtn = e.target.closest('button[data-codex-restart-runtime]');
+  if (restartCodexRuntimeBtn) {
+    restartCodexRuntimeBtn.disabled = true;
+    const log = document.getElementById('codexChatLog');
+    try {
+      const result = await codexApi('/coding/runtime/restart', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: activeCodexSessionId, force: false })
+      });
+      if (log) log.textContent = result.deferred ? 'RUNTIME RESTART QUEUED AFTER CURRENT RUN' : 'RUNTIME RESTARTED';
+      await loadCodexChat();
+    } catch (err) {
+      if (log) log.textContent = `RESTART FAILED: ${err.message}`;
+      restartCodexRuntimeBtn.disabled = false;
+    }
+    return;
+  }
+
+  const continueCodexBtn = e.target.closest('button[data-codex-continue]');
+  if (continueCodexBtn) {
+    const form = document.getElementById('codexChatForm');
+    if (!form) return;
+    form.elements.content.value = 'Lanjutkan pekerjaan terakhir pada session ini. Periksa progres yang sudah ada, selesaikan langkah berikutnya, dan validasi hasilnya.';
+    form.requestSubmit();
+    return;
+  }
+
+  const compactCodexToggle = e.target.closest('input[data-codex-compact]');
+  if (compactCodexToggle) {
+    codexCompactMode = compactCodexToggle.checked;
+    if (activeCodexSessionId) {
+      codexCompactBySession[activeCodexSessionId] = codexCompactMode;
+      localStorage.setItem('pm-codex-compact-by-session', JSON.stringify(codexCompactBySession));
+    }
+    const messageBox = document.getElementById('codexMessageList');
+    if (messageBox) messageBox.classList.toggle('compact-mode', codexCompactMode);
     return;
   }
 
@@ -1426,6 +2667,7 @@ document.addEventListener('click', async (e) => {
     if (toolBtn.dataset.tool === 'inspect') openInspect(projectId, name);
     if (toolBtn.dataset.tool === 'stats') openStats(projectId, name);
     if (toolBtn.dataset.tool === 'compose') openCompose(projectId, name);
+    if (toolBtn.dataset.tool === 'git') openGit(projectId, name);
     return;
   }
 
@@ -1434,6 +2676,19 @@ document.addEventListener('click', async (e) => {
   await api(`/api/projects/${btn.dataset.id}/${btn.dataset.action}`, { method: 'POST' });
   if (activeTab === 'dashboard') await loadDashboard();
   if (activeTab === 'projects') await loadProjects();
+});
+
+els.restoreBackupInput.addEventListener('change', async () => {
+  const file = els.restoreBackupInput.files[0];
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    if (!window.confirm('Restore Project Manager database? Current DB will be backed up first.')) return;
+    await api('/api/restore', { method: 'POST', body: JSON.stringify(parsed) });
+    window.alert('Restore selesai. Refresh browser.');
+  } catch (err) {
+    window.alert(`Restore gagal: ${err.message}`);
+  }
 });
 
 els.projectModalClose.addEventListener('click', closeProjectModal);
@@ -1603,6 +2858,61 @@ function resetUserForm() {
 }
 
 els.userCancelBtn.addEventListener('click', resetUserForm);
+
+els.aiAgentForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const payload = Object.fromEntries(new FormData(els.aiAgentForm).entries());
+  payload.isActive = els.aiAgentForm.elements.isActive.checked;
+  const isEdit = Boolean(payload.id);
+  setFormBusy(els.aiAgentForm, true, isEdit ? 'UPDATING...' : 'CREATING...');
+  try {
+    await api(isEdit ? `/api/ai-agents/${payload.id}` : '/api/ai-agents', {
+      method: isEdit ? 'PUT' : 'POST',
+      body: JSON.stringify(payload)
+    });
+    setLog(els.aiAgentLog, isEdit ? 'AI AGENT UPDATED' : 'AI AGENT CREATED');
+    resetAiAgentForm();
+    await loadAiAgents();
+  } catch (err) {
+    setLog(els.aiAgentLog, err.message);
+  } finally {
+    setFormBusy(els.aiAgentForm, false);
+  }
+});
+
+els.aiAgents.addEventListener('click', async (e) => {
+  const editBtn = e.target.closest('button[data-edit-agent]');
+  if (editBtn) {
+    const agent = aiAgentCache.find((item) => Number(item.id) === Number(editBtn.dataset.editAgent));
+    if (!agent) return;
+    els.aiAgentForm.elements.id.value = agent.id;
+    els.aiAgentForm.elements.name.value = agent.name;
+    els.aiAgentForm.elements.description.value = agent.description || '';
+    els.aiAgentForm.elements.parentAgentId.value = agent.parent_agent_id || '';
+    els.aiAgentForm.elements.systemPrompt.value = agent.system_prompt || '';
+    els.aiAgentForm.elements.defaultModel.value = agent.default_model || 'gpt-5.3-codex';
+    els.aiAgentForm.elements.defaultWorkDir.value = agent.default_work_dir || '~/';
+    els.aiAgentForm.elements.defaultSandboxMode.value = canonicalSandboxMode(agent.default_sandbox_mode);
+    els.aiAgentForm.elements.isActive.checked = Boolean(Number(agent.is_active));
+    els.aiAgentFormTitle.textContent = 'EDIT AI AGENT';
+    els.aiAgentSubmitBtn.textContent = 'UPDATE AGENT';
+    els.aiAgentCancelBtn.classList.remove('hidden');
+    return;
+  }
+  const deleteBtn = e.target.closest('button[data-delete-agent]');
+  if (!deleteBtn) return;
+  if (!window.confirm(`Delete AI Agent "${deleteBtn.dataset.agentName}"?`)) return;
+  try {
+    await api(`/api/ai-agents/${deleteBtn.dataset.deleteAgent}`, { method: 'DELETE' });
+    resetAiAgentForm();
+    setLog(els.aiAgentLog, 'AI AGENT DELETED');
+    await loadAiAgents();
+  } catch (err) {
+    setLog(els.aiAgentLog, err.message);
+  }
+});
+
+els.aiAgentCancelBtn.addEventListener('click', resetAiAgentForm);
 
 els.imagePullForm.addEventListener('submit', async (e) => {
   e.preventDefault();

@@ -104,6 +104,8 @@
     </section>
   </div>
 
+  <input id="restoreBackupInput" class="hidden" type="file" accept="application/json,.json" />
+
   <main id="loginView" class="login-shell hidden">
     <section class="login-card">
       <div class="brand-lockup login-brand">
@@ -145,6 +147,7 @@
           <button class="tab" data-tab="networks">Networks</button>
           <button class="tab" data-tab="volumes">Volumes</button>
           <div class="menu-group">Codex / AI</div>
+          <button class="tab" data-tab="aiAgents">AI Agents</button>
           <button class="tab" data-tab="codexAccount">Account</button>
           <button class="tab" data-tab="codexChat">Chat</button>
           <button class="tab" data-tab="codexSettings">Settings</button>
@@ -276,6 +279,56 @@
 
       <section id="volumesTab" class="tab-panel">
         <div id="volumes" class="list-grid"></div>
+      </section>
+
+      <section id="aiAgentsTab" class="tab-panel">
+        <div class="split-layout">
+          <div id="aiAgents" class="agent-list"></div>
+          <section id="aiAgentEditor" class="form-panel agent-editor">
+            <h3 id="aiAgentFormTitle">NEW AI AGENT</h3>
+            <form id="aiAgentForm" class="stack">
+              <input name="id" type="hidden" />
+              <label>Name</label>
+              <input name="name" required placeholder="Security Reviewer" />
+              <label>Description</label>
+              <textarea name="description" rows="2" placeholder="Agent responsibility and purpose"></textarea>
+              <label>Parent Agent</label>
+              <select id="aiAgentParentSelect" name="parentAgentId">
+                <option value="">No parent / root agent</option>
+              </select>
+              <label>System Prompt</label>
+              <textarea class="agent-prompt-editor" name="systemPrompt" required placeholder="Role, constraints, expected output, and quality bar."></textarea>
+              <div class="two-col">
+                <div>
+                  <label>Default Model</label>
+                  <select name="defaultModel">
+                    <option value="gpt-5.5">gpt-5.5</option>
+                    <option value="gpt-5.4">gpt-5.4</option>
+                    <option value="gpt-5.4-mini">gpt-5.4-mini</option>
+                    <option value="gpt-5.3-codex">gpt-5.3-codex</option>
+                    <option value="gpt-5.2-codex">gpt-5.2-codex</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Sandbox</label>
+                  <select name="defaultSandboxMode">
+                    <option value="workspace-write">workspace-write</option>
+                    <option value="full-access">full-access</option>
+                  </select>
+                </div>
+              </div>
+              <label>Default Workdir</label>
+              <input name="defaultWorkDir" value="~/" placeholder="~/" />
+              <label class="toggle-row">
+                <input name="isActive" type="checkbox" checked />
+                <span>Available in Chat</span>
+              </label>
+              <button id="aiAgentSubmitBtn" class="cut-button primary" type="submit">CREATE AGENT</button>
+              <button id="aiAgentCancelBtn" class="cut-button ghost hidden" type="button">CANCEL EDIT</button>
+            </form>
+            <pre id="aiAgentLog"></pre>
+          </section>
+        </div>
       </section>
 
       <section id="codexAccountTab" class="tab-panel">

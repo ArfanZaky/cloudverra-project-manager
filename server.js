@@ -4,7 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
 const { promisify } = require('util');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 
 const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.PORT || 3080);
@@ -22,8 +22,12 @@ const CODEXSESS_SOURCE_PATH = process.env.CODEXSESS_SOURCE_PATH || '/root/CodexS
 const CODEXSESS_SERVICE = process.env.CODEXSESS_SERVICE || 'codexsess.service';
 const CODEXSESS_BINARY = process.env.CODEXSESS_BINARY || '/usr/local/bin/codexsess';
 const CODEXSESS_INTERNAL_TOKEN = process.env.CODEXSESS_INTERNAL_TOKEN || '';
+const CODEX_QUEUE_DIR = path.join(path.dirname(DB_PATH), 'codex-queue');
 const INFRA_CONTAINERS = new Set(['nginx-proxy-manager', 'project-manager']);
 const codexChatJobs = new Map();
+const terminalSessions = new Map();
+const processingCodexQueueSessions = new Set();
+let codexQueueTimer = null;
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -38,7 +42,7 @@ function sqlValue(value) {
 
 async function sqlite(sql, json = false) {
   await fs.promises.mkdir(path.dirname(DB_PATH), { recursive: true });
-  const args = json ? ['-json', DB_PATH, sql] : [DB_PATH, sql];
+  const args = json ? ['-cmd', '.timeout 5000', '-json', DB_PATH, sql] : ['-cmd', '.timeout 5000', DB_PATH, sql];
   const { stdout } = await execFileAsync('sqlite3', args);
   return json ? JSON.parse(stdout || '[]') : stdout;
 }
@@ -64,6 +68,29 @@ async function listActivityLogs(limit = 18) {
     ORDER BY id DESC
     LIMIT ${safeLimit};
   `, true);
+}
+
+async function backupProjectManager() {
+  await sqlite('PRAGMA wal_checkpoint(FULL);');
+  const db = await fs.promises.readFile(DB_PATH);
+  return {
+    kind: 'cloudverra-project-manager-backup',
+    createdAt: new Date().toISOString(),
+    dbPath: DB_PATH,
+    dbBase64: db.toString('base64')
+  };
+}
+
+async function restoreProjectManager(body) {
+  const dbBase64 = String(body.dbBase64 || '').trim();
+  if (!dbBase64) throw new Error('dbBase64 wajib diisi');
+  const buffer = Buffer.from(dbBase64, 'base64');
+  if (!buffer.length) throw new Error('Backup kosong');
+  const backupPath = `${DB_PATH}.before-restore-${Date.now()}`;
+  if (fs.existsSync(DB_PATH)) await fs.promises.copyFile(DB_PATH, backupPath);
+  await fs.promises.writeFile(DB_PATH, buffer);
+  await initDb();
+  return { backupPath };
 }
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
@@ -124,6 +151,60 @@ async function initDb() {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS ai_agents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      system_prompt TEXT NOT NULL,
+      default_model TEXT NOT NULL DEFAULT 'gpt-5.3-codex',
+      default_work_dir TEXT NOT NULL DEFAULT '~/',
+      default_sandbox_mode TEXT NOT NULL DEFAULT 'workspace-write',
+      parent_agent_id INTEGER REFERENCES ai_agents(id) ON DELETE SET NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS codex_session_agents (
+      session_id TEXT PRIMARY KEY,
+      agent_id INTEGER NOT NULL REFERENCES ai_agents(id) ON DELETE CASCADE,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS project_context_codes (
+      project_type TEXT NOT NULL,
+      project_key TEXT NOT NULL,
+      context_code TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (project_type, project_key)
+    );
+    CREATE TABLE IF NOT EXISTS codex_chat_queue (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      preview TEXT NOT NULL DEFAULT '',
+      context_notice TEXT NOT NULL DEFAULT '',
+      attachment_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'waiting',
+      error TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      completed_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS project_deploy_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      container_name TEXT NOT NULL,
+      action TEXT NOT NULL,
+      commit_sha TEXT NOT NULL DEFAULT '',
+      branch TEXT NOT NULL DEFAULT '',
+      detail TEXT NOT NULL DEFAULT '',
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_codex_chat_queue_session_status
+      ON codex_chat_queue (session_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_project_deploy_history_container
+      ON project_deploy_history (container_name, created_at DESC);
   `);
 
   const existing = await sqlite('SELECT COUNT(*) AS count FROM users;', true);
@@ -133,6 +214,56 @@ async function initDb() {
       VALUES (${sqlValue(ADMIN_EMAIL)}, 'Administrator', 'admin', ${sqlValue(hashPassword(ADMIN_PASSWORD))});
     `);
   }
+
+  await seedAiAgents();
+  await sqlite(`
+    UPDATE ai_agents
+    SET default_sandbox_mode = CASE
+      WHEN default_sandbox_mode IN ('full', 'full-access', 'danger-full-access') THEN 'full-access'
+      ELSE 'workspace-write'
+    END;
+  `);
+}
+
+async function seedAiAgents() {
+  await sqlite(`
+    INSERT OR IGNORE INTO ai_agents (
+      name, description, system_prompt, default_model, default_work_dir, default_sandbox_mode
+    ) VALUES (
+      'Worker',
+      'Implementation owner for production tasks and delivery.',
+      'You are the Worker agent. Execute implementation tasks carefully, make concrete code changes when requested, validate outcomes, and report relevant risks. Use planning before risky multi-step work and verify quality before completion.',
+      'gpt-5.5',
+      '~/',
+      'workspace-write'
+    );
+  `);
+  const rows = await sqlite(`SELECT id FROM ai_agents WHERE name = 'Worker' LIMIT 1;`, true);
+  const workerId = Number(rows[0]?.id || 0);
+  if (!workerId) return;
+  await sqlite(`
+    INSERT OR IGNORE INTO ai_agents (
+      name, description, system_prompt, default_model, default_work_dir, default_sandbox_mode, parent_agent_id
+    ) VALUES
+    (
+      'Planning',
+      'Sub-agent for architecture, sequencing, dependencies, and risk decisions.',
+      'You are the Planning sub-agent. Produce concrete plans, architecture decisions, dependencies, rollout steps, and identified risks. Do not implement changes unless the user explicitly requests execution.',
+      'gpt-5.5',
+      '~/',
+      'workspace-write',
+      ${workerId}
+    ),
+    (
+      'QA',
+      'Sub-agent for validation, test coverage, and regression review.',
+      'You are the QA sub-agent. Focus on reproducible validation, missing tests, defects, regressions, security concerns, and clear acceptance evidence. Findings and verification steps must be explicit.',
+      'gpt-5.5',
+      '~/',
+      'workspace-write',
+      ${workerId}
+    );
+  `);
 }
 
 function parseCookies(req) {
@@ -177,6 +308,170 @@ async function requireAuth(req, res) {
     return null;
   }
   return user;
+}
+
+async function listAiAgents(includeInactive = false) {
+  return sqlite(`
+    SELECT
+      agent.id,
+      agent.name,
+      agent.description,
+      agent.system_prompt,
+      agent.default_model,
+      agent.default_work_dir,
+      agent.default_sandbox_mode,
+      agent.parent_agent_id,
+      agent.is_active,
+      agent.created_at,
+      agent.updated_at,
+      parent.name AS parent_name
+    FROM ai_agents agent
+    LEFT JOIN ai_agents parent ON parent.id = agent.parent_agent_id
+    ${includeInactive ? '' : 'WHERE agent.is_active = 1'}
+    ORDER BY CASE WHEN agent.parent_agent_id IS NULL THEN 0 ELSE 1 END, agent.name COLLATE NOCASE;
+  `, true);
+}
+
+async function getAiAgent(id) {
+  const rows = await sqlite(`
+    SELECT
+      agent.id,
+      agent.name,
+      agent.description,
+      agent.system_prompt,
+      agent.default_model,
+      agent.default_work_dir,
+      agent.default_sandbox_mode,
+      agent.parent_agent_id,
+      agent.is_active,
+      parent.name AS parent_name,
+      parent.system_prompt AS parent_system_prompt
+    FROM ai_agents agent
+    LEFT JOIN ai_agents parent ON parent.id = agent.parent_agent_id
+    WHERE agent.id = ${Number(id)}
+    LIMIT 1;
+  `, true);
+  return rows[0] || null;
+}
+
+function aiAgentPayload(body) {
+  const name = String(body.name || '').trim();
+  const description = String(body.description || '').trim();
+  const systemPrompt = String(body.systemPrompt || '').trim();
+  const defaultModel = String(body.defaultModel || 'gpt-5.3-codex').trim();
+  const defaultWorkDir = String(body.defaultWorkDir || '~/').trim() || '~/';
+  const sandboxInput = String(body.defaultSandboxMode || 'workspace-write').trim().toLowerCase();
+  const defaultSandboxMode = ['full', 'full-access', 'danger-full-access'].includes(sandboxInput)
+    ? 'full-access'
+    : 'workspace-write';
+  const parentAgentId = body.parentAgentId ? Number(body.parentAgentId) : null;
+  const isActive = body.isActive === false || body.isActive === 'false' ? 0 : 1;
+  if (!name || !systemPrompt) throw new Error('Name dan System Prompt wajib diisi');
+  if (parentAgentId !== null && (!Number.isInteger(parentAgentId) || parentAgentId <= 0)) {
+    throw new Error('Parent agent tidak valid');
+  }
+  return { name, description, systemPrompt, defaultModel, defaultWorkDir, defaultSandboxMode, parentAgentId, isActive };
+}
+
+async function selectedSessionAgent(sessionId) {
+  if (!sessionId) return null;
+  const rows = await sqlite(`
+    SELECT agent_id
+    FROM codex_session_agents
+    WHERE session_id = ${sqlValue(sessionId)}
+    LIMIT 1;
+  `, true);
+  return rows[0]?.agent_id || null;
+}
+
+async function setSessionAgent(body, user) {
+  const sessionId = String(body.sessionId || '').trim();
+  const agentId = body.agentId === null || body.agentId === undefined || body.agentId === ''
+    ? null
+    : Number(body.agentId);
+  if (!sessionId) throw new Error('Session wajib dipilih');
+  if (agentId !== null && (!Number.isInteger(agentId) || agentId <= 0 || !(await getAiAgent(agentId)))) {
+    throw new Error('Agent tidak valid');
+  }
+  if (agentId === null) {
+    await sqlite(`DELETE FROM codex_session_agents WHERE session_id = ${sqlValue(sessionId)};`);
+  } else {
+    await sqlite(`
+      INSERT INTO codex_session_agents (session_id, agent_id, updated_at)
+      VALUES (${sqlValue(sessionId)}, ${agentId}, CURRENT_TIMESTAMP)
+      ON CONFLICT(session_id) DO UPDATE SET
+        agent_id = excluded.agent_id,
+        updated_at = CURRENT_TIMESTAMP;
+    `);
+  }
+  await logActivity(user, 'codex.session.preferences', sessionId, `agent=${agentId || 'none'}`);
+  return { ok: true, selectedAgentId: agentId };
+}
+
+async function applyAiAgent(body, user) {
+  const id = Number(body.agentId);
+  const sessionId = String(body.sessionId || '').trim();
+  const userContent = String(body.content || '').trim();
+  if (!Number.isInteger(id) || id <= 0) throw new Error('Agent wajib dipilih');
+  const agent = await getAiAgent(id);
+  if (!agent || !Number(agent.is_active)) throw new Error('Agent tidak aktif atau tidak ditemukan');
+  if (sessionId) {
+    await sqlite(`
+      INSERT INTO codex_session_agents (session_id, agent_id, updated_at)
+      VALUES (${sqlValue(sessionId)}, ${agent.id}, CURRENT_TIMESTAMP)
+      ON CONFLICT(session_id) DO UPDATE SET
+        agent_id = excluded.agent_id,
+        updated_at = CURRENT_TIMESTAMP;
+    `);
+  }
+  const inheritedPrompt = agent.parent_system_prompt
+    ? `Parent agent context (${agent.parent_name}):\n${agent.parent_system_prompt}\n\n`
+    : '';
+  const content = [
+    '[AI AGENT PROFILE]',
+    `Name: ${agent.name}`,
+    inheritedPrompt + `Instructions:\n${agent.system_prompt}`,
+    '',
+    '[USER REQUEST]',
+    userContent || 'Analyze the attached input and respond according to your assigned role.'
+  ].join('\n');
+  await logActivity(user, 'codex.agent.apply', agent.name, `session=${sessionId || '-'}`);
+  return { agent, content };
+}
+
+function contextCodeBase(value, fallback = 'project') {
+  const code = String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 42);
+  return code || fallback;
+}
+
+async function ensureProjectContextCode(projectType, projectKey, preferredName) {
+  const existing = await sqlite(`
+    SELECT context_code FROM project_context_codes
+    WHERE project_type = ${sqlValue(projectType)} AND project_key = ${sqlValue(projectKey)}
+    LIMIT 1;
+  `, true);
+  if (existing[0]?.context_code) return existing[0].context_code;
+  const base = contextCodeBase(preferredName, projectType === 'docker' ? 'docker-project' : 'project');
+  let code = base;
+  let counter = 2;
+  for (;;) {
+    await sqlite(`
+      INSERT OR IGNORE INTO project_context_codes (project_type, project_key, context_code)
+      VALUES (${sqlValue(projectType)}, ${sqlValue(projectKey)}, ${sqlValue(code)});
+    `);
+    const saved = await sqlite(`
+      SELECT context_code FROM project_context_codes
+      WHERE project_type = ${sqlValue(projectType)} AND project_key = ${sqlValue(projectKey)}
+      LIMIT 1;
+    `, true);
+    if (saved[0]?.context_code) return saved[0].context_code;
+    code = `${base}-${counter}`;
+    counter += 1;
+  }
 }
 
 async function docker(args) {
@@ -340,20 +635,23 @@ async function listContainersWithDomains() {
     proxyError = error.message;
   }
 
-  const enriched = projects.map((project) => {
+  const enriched = [];
+  for (const project of projects) {
     const matches = proxyHosts.filter((host) =>
       host.forwardHost === project.name ||
       project.hostPorts.includes(Number(host.forwardPort))
     );
-    return {
+    const label = metaByName.get(project.name)?.label || '';
+    enriched.push({
       ...project,
-      label: metaByName.get(project.name)?.label || '',
-      displayName: metaByName.get(project.name)?.label || project.name,
+      label,
+      displayName: label || project.name,
+      contextCode: await ensureProjectContextCode('docker', project.name, label || project.name),
       domains: matches.flatMap((host) => host.domains),
       proxyHosts: matches,
       dependency: isDependencyContainer(project, matches)
-    };
-  });
+    });
+  }
 
   return { projects: enriched, proxyError };
 }
@@ -385,7 +683,7 @@ function healthTarget(project) {
 }
 
 async function listNonDockerProjects() {
-  return sqlite(`
+  const projects = await sqlite(`
     SELECT id, name_label AS nameLabel, domains, ports, source_path AS sourcePath,
       status, status_code AS statusCode, response_ms AS responseMs,
       last_checked_at AS lastCheckedAt, last_error AS lastError,
@@ -393,6 +691,81 @@ async function listNonDockerProjects() {
     FROM non_docker_projects
     ORDER BY name_label COLLATE NOCASE;
   `, true);
+  const enriched = [];
+  for (const project of projects) {
+    enriched.push({
+      ...project,
+      contextCode: await ensureProjectContextCode('non-docker', String(project.id), project.nameLabel)
+    });
+  }
+  return enriched;
+}
+
+function projectContextBlock(project, type) {
+  if (type === 'docker') {
+    return [
+      `Reference: [[${project.contextCode}]]`,
+      'Type: Docker',
+      `Name: ${project.displayName || project.name}`,
+      `Container: ${project.name}`,
+      `Image: ${project.image || '-'}`,
+      `Source: ${project.composeWorkingDir || 'Unknown'}`,
+      `Ports: ${project.ports || 'No published ports'}`,
+      `Domains: ${(project.domains || []).join(', ') || 'No domain assigned'}`,
+      `State: ${project.state || '-'} / ${project.status || '-'}`
+    ].join('\n');
+  }
+  return [
+    `Reference: [[${project.contextCode}]]`,
+    'Type: Non-Docker',
+    `Name: ${project.nameLabel}`,
+    `Source: ${project.sourcePath || 'Unknown'}`,
+    `Ports: ${project.ports || 'No ports assigned'}`,
+    `Domains: ${project.domains || 'No domain assigned'}`,
+    `Status: ${project.status || 'unknown'}${project.statusCode ? ` / HTTP ${project.statusCode}` : ''}`
+  ].join('\n');
+}
+
+async function resolveProjectContextMessage(content) {
+  const original = String(content || '');
+  const codes = [...new Set(
+    Array.from(original.matchAll(/\[\[([a-z0-9][a-z0-9_-]{0,63})\]\]/gi))
+      .map((match) => match[1].toLowerCase())
+  )];
+  if (!codes.length) return { content: original, contexts: [] };
+  const codeSql = codes.map(sqlValue).join(', ');
+  const mappings = await sqlite(`
+    SELECT project_type, project_key, context_code
+    FROM project_context_codes
+    WHERE context_code IN (${codeSql});
+  `, true);
+  if (!mappings.length) return { content: original, contexts: [] };
+  const [{ projects: dockerProjects }, nonDockerProjects] = await Promise.all([
+    listContainersWithDomains(),
+    listNonDockerProjects()
+  ]);
+  const contexts = mappings.map((mapping) => {
+    const project = mapping.project_type === 'docker'
+      ? dockerProjects.find((item) => item.name === mapping.project_key)
+      : nonDockerProjects.find((item) => String(item.id) === String(mapping.project_key));
+    if (!project) return null;
+    return {
+      code: mapping.context_code,
+      type: mapping.project_type,
+      text: projectContextBlock(project, mapping.project_type)
+    };
+  }).filter(Boolean);
+  if (!contexts.length) return { content: original, contexts: [] };
+  return {
+    contexts,
+    content: [
+      '[RESOLVED PROJECT CONTEXT]',
+      contexts.map((context) => context.text).join('\n\n'),
+      '',
+      '[USER REQUEST]',
+      original
+    ].join('\n')
+  };
 }
 
 async function checkNonDockerProject(project) {
@@ -670,6 +1043,73 @@ async function execProject(projectId, command) {
   return { project, output: `${stdout || ''}${stderr || ''}` };
 }
 
+async function startTerminalSession(projectId) {
+  const project = await getProject(projectId);
+  const id = crypto.randomBytes(12).toString('hex');
+  const proc = spawn('docker', ['exec', '-i', project.id, 'sh'], {
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  const session = {
+    id,
+    project: project.name,
+    output: '',
+    status: 'running',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    proc
+  };
+  const append = (chunk) => {
+    session.output = `${session.output}${String(chunk)}`.slice(-300000);
+    session.updatedAt = Date.now();
+  };
+  proc.stdout.on('data', append);
+  proc.stderr.on('data', append);
+  proc.on('exit', (code, signal) => {
+    session.status = 'closed';
+    append(`\n[terminal closed: ${signal || `exit ${code}`}]\n`);
+  });
+  proc.on('error', (error) => {
+    session.status = 'failed';
+    append(`\n[terminal error: ${error.message}]\n`);
+  });
+  terminalSessions.set(id, session);
+  proc.stdin.write('pwd\n');
+  return { id, project: project.name, status: session.status };
+}
+
+function terminalPublic(session) {
+  return {
+    id: session.id,
+    project: session.project,
+    status: session.status,
+    output: session.output,
+    updatedAt: session.updatedAt
+  };
+}
+
+function terminalSession(id) {
+  const session = terminalSessions.get(String(id || ''));
+  if (!session) throw new Error('Terminal session tidak ditemukan');
+  return session;
+}
+
+function writeTerminalSession(id, input) {
+  const session = terminalSession(id);
+  if (session.status !== 'running') throw new Error('Terminal session sudah ditutup');
+  session.proc.stdin.write(String(input || ''));
+  session.updatedAt = Date.now();
+  return terminalPublic(session);
+}
+
+function closeTerminalSession(id) {
+  const session = terminalSession(id);
+  if (session.status === 'running') {
+    session.proc.stdin.end('exit\n');
+    session.status = 'closing';
+  }
+  return terminalPublic(session);
+}
+
 async function readComposeProject(projectId) {
   const project = await getProject(projectId);
   const file = firstComposeFile(project);
@@ -691,6 +1131,107 @@ async function saveComposeProject(projectId, content, deploy) {
     deployOutput = await dockerCombined(args);
   }
   return { project, file, deployOutput };
+}
+
+async function projectGitDirectory(project) {
+  const directory = safeHostFile(project.composeWorkingDir);
+  if (!directory) throw new Error('Source directory tidak tersedia untuk Git');
+  const stat = await fs.promises.stat(directory).catch(() => null);
+  if (!stat?.isDirectory()) throw new Error('Source directory tidak ditemukan');
+  return directory;
+}
+
+async function gitCommand(directory, args) {
+  const { stdout, stderr } = await execFileAsync('git', ['-C', directory, ...args], {
+    timeout: 120000,
+    maxBuffer: 5 * 1024 * 1024
+  });
+  return `${stdout || ''}${stderr || ''}`.trim();
+}
+
+function safeGitRemote(remote) {
+  const value = String(remote || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    return value.replace(/\/\/[^/@\s]+@/, '//***@');
+  }
+}
+
+async function gitSummary(projectId) {
+  const project = await getProject(projectId);
+  const sourcePath = await projectGitDirectory(project);
+  try {
+    await gitCommand(sourcePath, ['rev-parse', '--is-inside-work-tree']);
+  } catch {
+    return { project, sourcePath, isRepo: false, history: [] };
+  }
+  const [branch, sha, message, remote, dirty, history] = await Promise.all([
+    gitCommand(sourcePath, ['branch', '--show-current']).catch(() => ''),
+    gitCommand(sourcePath, ['rev-parse', '--short=12', 'HEAD']).catch(() => ''),
+    gitCommand(sourcePath, ['log', '-1', '--pretty=%s']).catch(() => ''),
+    gitCommand(sourcePath, ['remote', 'get-url', 'origin']).catch(() => ''),
+    gitCommand(sourcePath, ['status', '--porcelain']).catch(() => ''),
+    sqlite(`
+      SELECT action, commit_sha AS commitSha, branch, detail, created_at AS createdAt
+      FROM project_deploy_history
+      WHERE container_name = ${sqlValue(project.name)}
+      ORDER BY id DESC LIMIT 12;
+    `, true)
+  ]);
+  return {
+    project,
+    sourcePath,
+    isRepo: true,
+    branch: branch || '(detached)',
+    commitSha: sha,
+    lastCommit: message,
+    remote: safeGitRemote(remote),
+    dirty: Boolean(dirty),
+    changedFiles: dirty ? dirty.split('\n').filter(Boolean) : [],
+    history
+  };
+}
+
+async function recordProjectDeployment(project, action, detail, user) {
+  const sourcePath = await projectGitDirectory(project);
+  const [commitSha, branch] = await Promise.all([
+    gitCommand(sourcePath, ['rev-parse', '--short=12', 'HEAD']).catch(() => ''),
+    gitCommand(sourcePath, ['branch', '--show-current']).catch(() => '')
+  ]);
+  await sqlite(`
+    INSERT INTO project_deploy_history (container_name, action, commit_sha, branch, detail, created_by)
+    VALUES (
+      ${sqlValue(project.name)}, ${sqlValue(action)}, ${sqlValue(commitSha)},
+      ${sqlValue(branch)}, ${sqlValue(String(detail || '').slice(0, 2000))}, ${sqlValue(user?.id || null)}
+    );
+  `);
+}
+
+async function pullProjectGit(projectId, user) {
+  const project = await getProject(projectId);
+  const sourcePath = await projectGitDirectory(project);
+  const output = await gitCommand(sourcePath, ['pull', '--ff-only']);
+  await recordProjectDeployment(project, 'PULL', output || 'Already up to date.', user);
+  await logActivity(user, 'project.git.pull', project.name, output || 'Already up to date.');
+  return { output, git: await gitSummary(projectId) };
+}
+
+async function deployProjectGit(projectId, user) {
+  const project = await getProject(projectId);
+  const file = firstComposeFile(project);
+  if (!file) throw new Error('Compose file tidak tersedia untuk deploy project ini');
+  const args = ['compose', '-f', file];
+  if (project.composeWorkingDir) args.push('--project-directory', project.composeWorkingDir);
+  args.push('up', '-d', project.composeService || project.name);
+  const output = await dockerCombined(args);
+  await recordProjectDeployment(project, 'DEPLOY', output || 'Compose deployment completed.', user);
+  await logActivity(user, 'project.git.deploy', project.name, output || 'Compose deployment completed.');
+  return { output, git: await gitSummary(projectId) };
 }
 
 function parseMemInfo(content) {
@@ -1023,6 +1564,60 @@ async function proxyCodex(req, res, pathname) {
   res.end(buffer);
 }
 
+async function proxyCodexWebSocket(req, socket, head) {
+  const user = await currentUser(req);
+  if (!user) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  const base = new URL(CODEXSESS_BASE_URL);
+  const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const requestHeaders = {
+    ...req.headers,
+    host: base.host,
+    'x-forwarded-host': forwardedHost,
+    'x-codexsess-internal-token': CODEXSESS_INTERNAL_TOKEN
+  };
+  delete requestHeaders.cookie;
+
+  const upstream = http.request({
+    host: base.hostname,
+    port: base.port || 80,
+    path: '/api/coding/ws',
+    method: 'GET',
+    headers: requestHeaders
+  });
+
+  upstream.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+    socket.write(
+      `HTTP/1.1 ${upstreamRes.statusCode} ${upstreamRes.statusMessage}\r\n` +
+      Object.entries(upstreamRes.headers)
+        .map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(', ') : value}`)
+        .join('\r\n') +
+      '\r\n\r\n'
+    );
+    if (upstreamHead && upstreamHead.length) socket.write(upstreamHead);
+    if (head && head.length) upstreamSocket.write(head);
+    upstreamSocket.pipe(socket);
+    socket.pipe(upstreamSocket);
+  });
+
+  upstream.on('response', (upstreamRes) => {
+    socket.write(`HTTP/1.1 ${upstreamRes.statusCode} ${upstreamRes.statusMessage}\r\nConnection: close\r\n\r\n`);
+    upstreamRes.resume();
+    socket.destroy();
+  });
+
+  upstream.on('error', () => {
+    socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    socket.destroy();
+  });
+
+  upstream.end();
+}
+
 function trimCodexChatJobs() {
   const cutoff = Date.now() - 60 * 60 * 1000;
   for (const [id, job] of codexChatJobs.entries()) {
@@ -1077,6 +1672,163 @@ function startCodexChatJob(payload) {
     });
 
   return codexChatJobs.get(id);
+}
+
+async function codexJson(endpoint, options = {}) {
+  const response = await fetch(`${CODEXSESS_BASE_URL}${endpoint}`, {
+    method: options.method || 'GET',
+    headers: codexHeaders(),
+    body: options.body ? JSON.stringify(options.body) : undefined
+  });
+  const contentType = response.headers.get('content-type') || '';
+  const body = contentType.includes('application/json') ? await response.json() : { error: await response.text() };
+  if (!response.ok) {
+    const message = body.error?.message || body.error || body.message || `CodexSess HTTP ${response.status}`;
+    const error = new Error(String(message));
+    error.status = response.status;
+    throw error;
+  }
+  return body;
+}
+
+async function listCodexQueue(sessionId) {
+  return sqlite(`
+    SELECT id, session_id AS sessionId, preview, context_notice AS contextNotice,
+      attachment_count AS attachmentCount, status, error, created_at AS createdAt,
+      updated_at AS updatedAt
+    FROM codex_chat_queue
+    WHERE session_id = ${sqlValue(sessionId)}
+      AND status IN ('waiting', 'sending', 'failed')
+    ORDER BY created_at ASC, id ASC;
+  `, true);
+}
+
+async function queueCodexMessage(body, user) {
+  const payload = body.payload || {};
+  const sessionId = String(payload.session_id || body.sessionId || '').trim();
+  const content = String(payload.content || '').trim();
+  const hasAttachments = Array.isArray(payload.attachments) && payload.attachments.length > 0;
+  if (!sessionId || (!content && !hasAttachments)) throw new Error('session_id dan content/file wajib diisi');
+  const id = crypto.randomBytes(12).toString('hex');
+  const payloadPath = path.join(CODEX_QUEUE_DIR, `${id}.json`);
+  const preview = String(body.preview || content || '[File attachment]').replace(/\s+/g, ' ').trim().slice(0, 220);
+  const contextNotice = String(body.contextNotice || '').trim().slice(0, 220);
+  await fs.promises.mkdir(CODEX_QUEUE_DIR, { recursive: true });
+  await fs.promises.writeFile(payloadPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+  await sqlite(`
+    INSERT INTO codex_chat_queue (
+      id, session_id, payload_json, preview, context_notice, attachment_count, created_by
+    ) VALUES (
+      ${sqlValue(id)},
+      ${sqlValue(sessionId)},
+      ${sqlValue(payloadPath)},
+      ${sqlValue(preview)},
+      ${sqlValue(contextNotice)},
+      ${Array.isArray(payload.attachments) ? payload.attachments.length : 0},
+      ${sqlValue(user?.id || null)}
+    );
+  `);
+  await logActivity(user, 'codex.chat.queue', sessionId, preview);
+  processPersistentCodexQueue().catch(() => {});
+  return { id, sessionId };
+}
+
+async function retryCodexQueueItem(id, user) {
+  await sqlite(`
+    UPDATE codex_chat_queue
+    SET status = 'waiting', error = '', updated_at = CURRENT_TIMESTAMP
+    WHERE id = ${sqlValue(id)} AND status = 'failed';
+  `);
+  await logActivity(user, 'codex.chat.queue.retry', id, 'Retry queued message');
+  processPersistentCodexQueue().catch(() => {});
+}
+
+async function removeCodexQueueItem(id, user) {
+  const rows = await sqlite(`
+    SELECT payload_json AS payloadPath FROM codex_chat_queue
+    WHERE id = ${sqlValue(id)} AND status IN ('waiting', 'failed') LIMIT 1;
+  `, true);
+  await sqlite(`
+    DELETE FROM codex_chat_queue
+    WHERE id = ${sqlValue(id)} AND status IN ('waiting', 'failed');
+  `);
+  if (rows[0]?.payloadPath) await fs.promises.rm(rows[0].payloadPath, { force: true }).catch(() => {});
+  await logActivity(user, 'codex.chat.queue.remove', id, 'Removed queued message');
+}
+
+async function clearCodexQueue(sessionId, user) {
+  const rows = await sqlite(`
+    SELECT payload_json AS payloadPath FROM codex_chat_queue
+    WHERE session_id = ${sqlValue(sessionId)} AND status IN ('waiting', 'failed');
+  `, true);
+  await sqlite(`
+    DELETE FROM codex_chat_queue
+    WHERE session_id = ${sqlValue(sessionId)} AND status IN ('waiting', 'failed');
+  `);
+  await Promise.all(rows.map((row) => fs.promises.rm(row.payloadPath, { force: true }).catch(() => {})));
+  await logActivity(user, 'codex.chat.queue.clear', sessionId, 'Cleared waiting messages');
+}
+
+async function runCodexQueueSession(item) {
+  const sessionId = item.session_id;
+  if (processingCodexQueueSessions.has(sessionId)) return;
+  processingCodexQueueSessions.add(sessionId);
+  try {
+    const runtime = await codexJson(`/api/coding/runtime/status?session_id=${encodeURIComponent(sessionId)}`);
+    if (runtime.in_flight) return;
+    await sqlite(`
+      UPDATE codex_chat_queue
+      SET status = 'sending', error = '', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${sqlValue(item.id)} AND status = 'waiting';
+    `);
+    try {
+      const payload = JSON.parse(await fs.promises.readFile(item.payload_json, 'utf8'));
+      await codexJson('/api/coding/chat', { method: 'POST', body: payload });
+      await sqlite(`
+        UPDATE codex_chat_queue
+        SET status = 'done', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ${sqlValue(item.id)};
+      `);
+      await fs.promises.rm(item.payload_json, { force: true }).catch(() => {});
+    } catch (error) {
+      const busy = error.status === 409 || /busy|running|in.?flight|active/i.test(error.message);
+      await sqlite(`
+        UPDATE codex_chat_queue
+        SET status = ${sqlValue(busy ? 'waiting' : 'failed')},
+          error = ${sqlValue(busy ? '' : error.message)},
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ${sqlValue(item.id)};
+      `);
+    }
+  } catch {
+    // CodexSess can be unavailable briefly; retain waiting messages for the next tick.
+  } finally {
+    processingCodexQueueSessions.delete(sessionId);
+  }
+}
+
+async function processPersistentCodexQueue() {
+  const waiting = await sqlite(`
+    SELECT queue.id, queue.session_id, queue.payload_json
+    FROM codex_chat_queue queue
+    JOIN (
+      SELECT session_id, MIN(created_at) AS created_at
+      FROM codex_chat_queue
+      WHERE status = 'waiting'
+      GROUP BY session_id
+    ) oldest ON oldest.session_id = queue.session_id AND oldest.created_at = queue.created_at
+    WHERE queue.status = 'waiting'
+    ORDER BY queue.created_at ASC;
+  `, true);
+  await Promise.all(waiting.map((item) => runCodexQueueSession(item)));
+}
+
+function startCodexQueueWorker() {
+  if (codexQueueTimer) return;
+  codexQueueTimer = setInterval(() => {
+    processPersistentCodexQueue().catch((error) => console.error('codex queue worker:', error.message));
+  }, 2500);
+  processPersistentCodexQueue().catch(() => {});
 }
 
 function serveStatic(req, res) {
@@ -1149,11 +1901,42 @@ async function handleApi(req, res, pathname) {
     return proxyCodex(req, res, pathname);
   }
 
+  if (req.method === 'GET' && pathname === '/api/codex-chat/queue') {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+    if (!sessionId) return sendJson(res, 400, { error: 'sessionId wajib diisi' });
+    return sendJson(res, 200, { queue: await listCodexQueue(sessionId) });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/codex-chat/queue') {
+    const queued = await queueCodexMessage(await readBody(req), user);
+    return sendJson(res, 201, { ok: true, queued });
+  }
+
+  if (req.method === 'DELETE' && pathname === '/api/codex-chat/queue') {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+    if (!sessionId) return sendJson(res, 400, { error: 'sessionId wajib diisi' });
+    await clearCodexQueue(sessionId, user);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'DELETE' && pathname.startsWith('/api/codex-chat/queue/')) {
+    await removeCodexQueueItem(pathname.split('/')[4], user);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/codex-chat/queue/') && pathname.endsWith('/retry')) {
+    await retryCodexQueueItem(pathname.split('/')[4], user);
+    return sendJson(res, 200, { ok: true });
+  }
+
   if (req.method === 'POST' && pathname === '/api/codex-chat/send') {
     const body = await readBody(req);
     const sessionId = String(body.session_id || '').trim();
     const content = String(body.content || '').trim();
-    if (!sessionId || !content) return sendJson(res, 400, { error: 'session_id dan content wajib diisi' });
+    const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
+    if (!sessionId || (!content && !hasAttachments)) return sendJson(res, 400, { error: 'session_id dan content/file wajib diisi' });
     const job = startCodexChatJob(body);
     await logActivity(user, 'codex.chat.send', sessionId, 'Chat message queued');
     return sendJson(res, 202, { ok: true, job });
@@ -1166,8 +1949,110 @@ async function handleApi(req, res, pathname) {
     return sendJson(res, 200, { job });
   }
 
+  if (req.method === 'GET' && pathname === '/api/ai-agents') {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const includeInactive = url.searchParams.get('all') === '1';
+    const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+    return sendJson(res, 200, {
+      agents: await listAiAgents(includeInactive),
+      selectedAgentId: await selectedSessionAgent(sessionId)
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/project-context/resolve') {
+    const body = await readBody(req);
+    const result = await resolveProjectContextMessage(body.content);
+    if (result.contexts.length) {
+      await logActivity(user, 'codex.context.resolve', result.contexts.map((item) => `[[${item.code}]]`).join(', '), 'Project context injected into chat');
+    }
+    return sendJson(res, 200, result);
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai-agents/apply') {
+    const body = await readBody(req);
+    return sendJson(res, 200, await applyAiAgent(body, user));
+  }
+
+  if (req.method === 'PUT' && pathname === '/api/ai-agents/session-selection') {
+    return sendJson(res, 200, await setSessionAgent(await readBody(req), user));
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai-agents') {
+    const body = aiAgentPayload(await readBody(req));
+    if (body.parentAgentId && !(await getAiAgent(body.parentAgentId))) {
+      return sendJson(res, 400, { error: 'Parent agent tidak ditemukan' });
+    }
+    await sqlite(`
+      INSERT INTO ai_agents (
+        name, description, system_prompt, default_model, default_work_dir,
+        default_sandbox_mode, parent_agent_id, is_active, created_by
+      ) VALUES (
+        ${sqlValue(body.name)},
+        ${sqlValue(body.description)},
+        ${sqlValue(body.systemPrompt)},
+        ${sqlValue(body.defaultModel)},
+        ${sqlValue(body.defaultWorkDir)},
+        ${sqlValue(body.defaultSandboxMode)},
+        ${sqlValue(body.parentAgentId)},
+        ${body.isActive},
+        ${user.id}
+      );
+    `);
+    await logActivity(user, 'agent.create', body.name, body.parentAgentId ? `parent=${body.parentAgentId}` : 'root agent');
+    return sendJson(res, 201, { ok: true });
+  }
+
+  if (req.method === 'PUT' && pathname.startsWith('/api/ai-agents/')) {
+    const id = Number(pathname.split('/')[3]);
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Agent id tidak valid' });
+    const body = aiAgentPayload(await readBody(req));
+    if (body.parentAgentId === id) return sendJson(res, 400, { error: 'Agent tidak bisa menjadi parent dirinya sendiri' });
+    if (body.parentAgentId && !(await getAiAgent(body.parentAgentId))) {
+      return sendJson(res, 400, { error: 'Parent agent tidak ditemukan' });
+    }
+    await sqlite(`
+      UPDATE ai_agents SET
+        name = ${sqlValue(body.name)},
+        description = ${sqlValue(body.description)},
+        system_prompt = ${sqlValue(body.systemPrompt)},
+        default_model = ${sqlValue(body.defaultModel)},
+        default_work_dir = ${sqlValue(body.defaultWorkDir)},
+        default_sandbox_mode = ${sqlValue(body.defaultSandboxMode)},
+        parent_agent_id = ${sqlValue(body.parentAgentId)},
+        is_active = ${body.isActive},
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id};
+    `);
+    await logActivity(user, 'agent.update', body.name, `id=${id}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'DELETE' && pathname.startsWith('/api/ai-agents/')) {
+    const id = Number(pathname.split('/')[3]);
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Agent id tidak valid' });
+    const agent = await getAiAgent(id);
+    if (!agent) return sendJson(res, 404, { error: 'Agent tidak ditemukan' });
+    await sqlite(`UPDATE ai_agents SET parent_agent_id = NULL WHERE parent_agent_id = ${id};`);
+    await sqlite(`DELETE FROM codex_session_agents WHERE agent_id = ${id};`);
+    await sqlite(`DELETE FROM ai_agents WHERE id = ${id};`);
+    await logActivity(user, 'agent.delete', agent.name, `id=${id}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
   if (req.method === 'GET' && pathname === '/api/dashboard') {
     return sendJson(res, 200, await dashboardStats());
+  }
+
+  if (req.method === 'GET' && pathname === '/api/backup') {
+    await logActivity(user, 'backup.create', 'project-manager', 'Backup exported');
+    return sendJson(res, 200, await backupProjectManager());
+  }
+
+  if (req.method === 'POST' && pathname === '/api/restore') {
+    const body = await readBody(req);
+    const result = await restoreProjectManager(body);
+    await logActivity(user, 'backup.restore', 'project-manager', result.backupPath);
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (req.method === 'GET' && pathname === '/api/proxy-hosts') {
@@ -1425,6 +2310,29 @@ async function handleApi(req, res, pathname) {
     return sendJson(res, 200, await execProject(id, body.command));
   }
 
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.endsWith('/terminal')) {
+    const id = pathname.split('/')[3];
+    const session = await startTerminalSession(id);
+    await logActivity(user, 'project.terminal.start', session.project, `session=${session.id}`);
+    return sendJson(res, 201, { session });
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/terminal-sessions/')) {
+    const id = pathname.split('/')[3];
+    return sendJson(res, 200, { session: terminalPublic(terminalSession(id)) });
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/terminal-sessions/') && pathname.endsWith('/input')) {
+    const id = pathname.split('/')[3];
+    const body = await readBody(req);
+    return sendJson(res, 200, { session: writeTerminalSession(id, body.input) });
+  }
+
+  if (req.method === 'DELETE' && pathname.startsWith('/api/terminal-sessions/')) {
+    const id = pathname.split('/')[3];
+    return sendJson(res, 200, { session: closeTerminalSession(id) });
+  }
+
   if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/compose')) {
     const id = pathname.split('/')[3];
     return sendJson(res, 200, await readComposeProject(id));
@@ -1434,6 +2342,18 @@ async function handleApi(req, res, pathname) {
     const id = pathname.split('/')[3];
     const body = await readBody(req);
     return sendJson(res, 200, { ok: true, ...await saveComposeProject(id, body.content, Boolean(body.deploy)) });
+  }
+
+  if (req.method === 'GET' && pathname.startsWith('/api/projects/') && pathname.endsWith('/git')) {
+    return sendJson(res, 200, await gitSummary(pathname.split('/')[3]));
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.endsWith('/git/pull')) {
+    return sendJson(res, 200, { ok: true, ...await pullProjectGit(pathname.split('/')[3], user) });
+  }
+
+  if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.endsWith('/git/deploy')) {
+    return sendJson(res, 200, { ok: true, ...await deployProjectGit(pathname.split('/')[3], user) });
   }
 
   if (req.method === 'POST' && pathname.startsWith('/api/projects/') && pathname.split('/').length === 5) {
@@ -1494,8 +2414,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on('upgrade', (req, socket, head) => {
+  const pathname = new URL(req.url, `http://${req.headers.host}`).pathname;
+  if (pathname === '/api/codex/coding/ws') {
+    proxyCodexWebSocket(req, socket, head).catch(() => {
+      socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+      socket.destroy();
+    });
+    return;
+  }
+  socket.destroy();
+});
+
 initDb().then(() => {
   checkNonDockerProjects().catch((error) => console.error('Non-Docker status check failed:', error.message));
+  startCodexQueueWorker();
   setInterval(() => {
     checkNonDockerProjects().catch((error) => console.error('Non-Docker status check failed:', error.message));
   }, 60000);
