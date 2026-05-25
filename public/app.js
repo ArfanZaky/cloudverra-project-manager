@@ -867,28 +867,31 @@ function renderCodexQueue(sessionId) {
   const target = document.getElementById('codexChatQueue');
   if (!target || sessionId !== activeCodexSessionId) return;
   const queue = codexQueueFor(sessionId);
-  target.classList.toggle('hidden', !queue.length);
-  if (!queue.length) {
+  const visibleQueue = queue.filter((entry) => entry.status !== 'sending');
+  const sendingCount = queue.length - visibleQueue.length;
+  target.classList.toggle('hidden', !visibleQueue.length);
+  if (!visibleQueue.length) {
     target.innerHTML = '';
     return;
   }
   target.innerHTML = `
     <div class="codex-queue-head">
       <strong>MESSAGE QUEUE</strong>
-      <span>${queue.length} PENDING</span>
+      <span>${visibleQueue.length} WAITING</span>
+      ${sendingCount ? `<span>${sendingCount} RUNNING</span>` : ''}
       <button class="cut-button ghost" type="button" data-clear-codex-queue="${escapeHtml(sessionId)}">CLEAR WAITING</button>
     </div>
     <div class="codex-queue-items">
-      ${queue.map((entry, index) => `
+      ${visibleQueue.map((entry, index) => `
         <article class="codex-queue-item ${escapeHtml(entry.status)}">
           <span class="codex-queue-number">#${index + 1}</span>
           <div>
-            <strong>${entry.status === 'sending' ? 'SENDING' : entry.status === 'failed' ? 'FAILED' : 'WAITING'}</strong>
+            <strong>${entry.status === 'failed' ? 'FAILED' : 'WAITING'}</strong>
             <p>${escapeHtml(codexQueuePreview(entry))}</p>
             <small>${Number(entry.attachmentCount ?? entry.payload?.attachments?.length ?? 0) ? `${Number(entry.attachmentCount ?? entry.payload?.attachments?.length)} attachment(s) / ` : ''}${escapeHtml(entry.error || entry.contextNotice || 'Ready to send')}</small>
           </div>
           ${entry.status === 'failed' ? `<button class="cut-button ghost" type="button" data-retry-codex-queue="${escapeHtml(entry.id)}">RETRY</button>` : ''}
-          ${entry.status !== 'sending' ? `<button class="cut-button danger" type="button" data-remove-codex-queue="${escapeHtml(entry.id)}">REMOVE</button>` : ''}
+          <button class="cut-button danger" type="button" data-remove-codex-queue="${escapeHtml(entry.id)}">REMOVE</button>
         </article>
       `).join('')}
     </div>
