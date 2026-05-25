@@ -29,6 +29,9 @@ let codexPendingPreviewUrls = [];
 let codexAttachmentManagerOpen = false;
 let codexAttachmentFilter = 'all';
 let codexAttachmentItems = [];
+let codexArtifacts = [];
+let activeCodexArtifactId = '';
+let codexContextPreviewTimer = null;
 const codexChatQueues = new Map();
 const codexQueueDispatching = new Set();
 let codexQueueMonitorTimer = null;
@@ -397,15 +400,21 @@ function codexRow(title, lines = [], badge = '') {
 
 function codexRuntimeStatus(value) {
   const status = String(value || 'idle').trim().toLowerCase();
-  return status === 'running' || status === 'starting' ? 'running' : 'idle';
+  if (['running', 'starting', 'streaming', 'busy'].includes(status)) return status === 'streaming' ? 'streaming' : 'running';
+  if (['queued', 'waiting'].includes(status)) return 'queued';
+  if (['failed', 'error'].includes(status)) return 'failed';
+  if (['auth', 'needs_auth', 'login'].includes(status)) return 'auth';
+  return 'idle';
 }
 
 function updateCodexRuntimeStatus(sessionId, statusValue) {
   const status = codexRuntimeStatus(statusValue);
   const card = document.querySelector(`[data-codex-runtime-session="${CSS.escape(String(sessionId || ''))}"]`);
   if (card) {
-    card.classList.toggle('running', status === 'running');
+    card.classList.toggle('running', status === 'running' || status === 'streaming');
     card.classList.toggle('idle', status === 'idle');
+    card.classList.toggle('queued', status === 'queued');
+    card.classList.toggle('failed', status === 'failed' || status === 'auth');
     const badge = card.querySelector('.badge');
     if (badge) badge.textContent = status.toUpperCase();
     const line = card.querySelector('[data-codex-runtime-line]');
@@ -414,8 +423,10 @@ function updateCodexRuntimeStatus(sessionId, statusValue) {
   if (String(sessionId || '') !== activeCodexSessionId) return;
   const pill = document.querySelector('[data-active-codex-runtime]');
   if (!pill) return;
-  pill.classList.toggle('running', status === 'running');
+  pill.classList.toggle('running', status === 'running' || status === 'streaming');
   pill.classList.toggle('idle', status === 'idle');
+  pill.classList.toggle('queued', status === 'queued');
+  pill.classList.toggle('failed', status === 'failed' || status === 'auth');
   pill.querySelector('span').textContent = status.toUpperCase();
 }
 
@@ -492,8 +503,10 @@ function sessionCard(session) {
   card.dataset.codexRuntimeSession = session.id;
   card.querySelector('p').dataset.codexRuntimeLine = '1';
   card.classList.toggle('codex-session-active', active);
-  card.classList.toggle('running', status === 'running');
+  card.classList.toggle('running', status === 'running' || status === 'streaming');
   card.classList.toggle('idle', status === 'idle');
+  card.classList.toggle('queued', status === 'queued');
+  card.classList.toggle('failed', status === 'failed' || status === 'auth');
   card.classList.toggle('codex-session-pinned', pinned);
   card.appendChild(actionButton('VIEW', 'cut-button ghost', { codexSession: session.id }));
   card.appendChild(actionButton(pinned ? 'UNPIN' : 'PIN', 'cut-button ghost', { codexPinSession: session.id }));
@@ -591,6 +604,194 @@ function renderCodexAttachments(container, attachments = []) {
   container.appendChild(grid);
 }
 
+function appendCodexTextChunk(container, value) {
+  const textValue = String(value || '').trim();
+  if (!textValue) return;
+  const p = document.createElement('p');
+  p.textContent = textValue;
+  container.appendChild(p);
+}
+
+function extractCodexCodeBlocks(value) {
+  const source = String(value || '');
+  const fencePattern = /```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g;
+  const blocks = [];
+  let match;
+  while ((match = fencePattern.exec(source)) !== null) {
+    blocks.push({
+      language: String(match[1] || 'code').trim().toUpperCase() || 'CODE',
+      code: String(match[2] || '').replace(/^\n+|\n+$/g, '')
+    });
+  }
+  return blocks;
+}
+
+function codexArtifactTitle(language, index) {
+  return `${language || 'CODE'} ARTIFACT #${index + 1}`;
+}
+
+function renderCodexCodeBlock(container, languageValue, codeValue, artifactId = '') {
+  const language = String(languageValue || 'CODE').trim().toUpperCase() || 'CODE';
+  const codeBlock = document.createElement('article');
+  codeBlock.className = 'codex-code-block';
+  codeBlock.innerHTML = `
+    <div class="codex-code-head">
+      <button class="codex-code-lang" type="button">${escapeHtml(language)}</button>
+      <div class="codex-code-actions">
+        ${language === 'HTML' ? '<button class="codex-code-copy" type="button" data-preview-code="1">PREVIEW</button>' : ''}
+        ${artifactId ? `<button class="codex-code-copy" type="button" data-open-artifact="${escapeHtml(artifactId)}">ARTIFACT</button>` : ''}
+        <button class="codex-code-copy" type="button" data-copy-code="1">COPY</button>
+      </div>
+    </div>
+  `;
+  const pre = document.createElement('pre');
+  const code = document.createElement('code');
+  code.textContent = String(codeValue || '');
+  pre.appendChild(code);
+  codeBlock.appendChild(pre);
+  container.appendChild(codeBlock);
+}
+
+function renderCodexMessageBody(container, value) {
+  const body = document.createElement('div');
+  body.className = 'codex-message-body';
+  const source = String(value || '');
+  const fencePattern = /```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g;
+  let cursor = 0;
+  let match;
+  while ((match = fencePattern.exec(source)) !== null) {
+    appendCodexTextChunk(body, source.slice(cursor, match.index));
+    const language = String(match[1] || 'code').trim().toUpperCase() || 'CODE';
+    renderCodexCodeBlock(body, language, String(match[2] || '').replace(/^\n+|\n+$/g, ''));
+    cursor = match.index + match[0].length;
+  }
+  appendCodexTextChunk(body, source.slice(cursor));
+  container.appendChild(body);
+}
+
+function collectCodexArtifacts(messages = []) {
+  const artifacts = [];
+  messages.forEach((message) => {
+    const role = String(message.role || '').toLowerCase();
+    if (role !== 'assistant') return;
+    extractCodexCodeBlocks(codexMessageText(message)).forEach((block) => {
+      artifacts.push({
+        id: `artifact-${artifacts.length + 1}`,
+        title: codexArtifactTitle(block.language, artifacts.length),
+        language: block.language,
+        code: block.code,
+        createdAt: message.created_at || ''
+      });
+    });
+  });
+  return artifacts;
+}
+
+function estimateCodexUsage(messages = [], outputs = []) {
+  const textChars = messages.reduce((sum, message) => sum + codexMessageText(message).length, 0);
+  const userMessages = messages.filter((message) => String(message.role || '').toLowerCase() === 'user').length;
+  const assistantMessages = messages.filter((message) => String(message.role || '').toLowerCase() === 'assistant').length;
+  const uploadedFiles = messages.reduce((sum, message) => sum + (message.attachments || []).length, 0);
+  return {
+    messages: messages.length,
+    userMessages,
+    assistantMessages,
+    estimatedTokens: Math.max(0, Math.ceil(textChars / 4)),
+    artifacts: codexArtifacts.length,
+    files: uploadedFiles + outputs.length
+  };
+}
+
+function renderCodexUsage(messages = [], outputs = []) {
+  const target = document.getElementById('codexSessionUsage');
+  if (!target) return;
+  const usage = estimateCodexUsage(messages, outputs);
+  target.innerHTML = `
+    <div><span>Messages</span><strong>${usage.messages}</strong><small>${usage.userMessages} user / ${usage.assistantMessages} ai</small></div>
+    <div><span>Est. Tokens</span><strong>${usage.estimatedTokens}</strong><small>local char estimate</small></div>
+    <div><span>Artifacts</span><strong>${usage.artifacts}</strong><small>code blocks</small></div>
+    <div><span>Files</span><strong>${usage.files}</strong><small>uploaded + generated</small></div>
+  `;
+}
+
+function renderCodexArtifacts() {
+  const target = document.getElementById('codexArtifactPanel');
+  if (!target) return;
+  if (!codexArtifacts.length) {
+    target.innerHTML = `
+      <div class="codex-artifact-empty">
+        <strong>ARTIFACTS</strong>
+        <p>Code block dari jawaban AI akan muncul di sini.</p>
+      </div>
+    `;
+    return;
+  }
+  const selected = codexArtifacts.find((item) => item.id === activeCodexArtifactId) || codexArtifacts[codexArtifacts.length - 1];
+  activeCodexArtifactId = selected.id;
+  target.innerHTML = `
+    <div class="codex-artifact-head">
+      <strong>ARTIFACTS</strong>
+      <span>${codexArtifacts.length} ITEMS</span>
+    </div>
+    <div class="codex-artifact-tabs">
+      ${codexArtifacts.map((item) => `
+        <button class="${item.id === selected.id ? 'active' : ''}" type="button" data-open-artifact="${escapeHtml(item.id)}">
+          ${escapeHtml(item.language)}
+        </button>
+      `).join('')}
+    </div>
+    <article class="codex-artifact-view">
+      <div class="codex-artifact-title">
+        <strong>${escapeHtml(selected.title)}</strong>
+        <small>${escapeHtml(selected.createdAt || '')}</small>
+      </div>
+      <div class="codex-code-actions">
+        ${selected.language === 'HTML' ? '<button class="codex-code-copy" type="button" data-preview-artifact="1">PREVIEW HTML</button>' : ''}
+        <button class="codex-code-copy" type="button" data-copy-artifact="1">COPY</button>
+      </div>
+      <pre><code>${escapeHtml(selected.code)}</code></pre>
+      ${selected.language === 'HTML' ? `<iframe class="codex-html-preview" sandbox="" srcdoc="${escapeHtml(selected.code)}"></iframe>` : ''}
+    </article>
+  `;
+}
+
+function previewCodexHtml(code, title = 'HTML PREVIEW') {
+  const wrap = document.createElement('div');
+  wrap.className = 'codex-preview-modal';
+  const iframe = document.createElement('iframe');
+  iframe.className = 'codex-html-preview large';
+  iframe.setAttribute('sandbox', '');
+  iframe.srcdoc = String(code || '');
+  wrap.appendChild(iframe);
+  openToolModal(title, wrap);
+}
+
+function updateCodexContextPreview(contexts = [], loading = false) {
+  const target = document.getElementById('codexContextPreview');
+  if (!target) return;
+  if (loading) {
+    target.classList.remove('hidden');
+    target.innerHTML = '<strong>PROJECT CONTEXT</strong><p>Resolving context...</p>';
+    return;
+  }
+  target.classList.toggle('hidden', !contexts.length);
+  if (!contexts.length) {
+    target.innerHTML = '';
+    return;
+  }
+  target.innerHTML = `
+    <strong>PROJECT CONTEXT AUTO ATTACH</strong>
+    <div class="codex-context-grid">
+      ${contexts.map((context) => `
+        <article>
+          <span>[[${escapeHtml(context.code)}]]</span>
+          <small>${escapeHtml(String(context.text || '').split('\n').slice(1, 5).join(' / '))}</small>
+        </article>
+      `).join('')}
+    </div>
+  `;
+}
+
 function renderCodexMessages(target, messages = [], outputs = []) {
   target.innerHTML = '';
   const imageOutputs = outputs.filter((output) => String(output.mime_type || '').startsWith('image/'));
@@ -606,6 +807,9 @@ function renderCodexMessages(target, messages = [], outputs = []) {
     .map(normalizeCodexDisplayMessage)
     .filter(Boolean)
     .sort((a, b) => Number(a.sequence_no || 0) - Number(b.sequence_no || 0));
+  codexArtifacts = collectCodexArtifacts(displayMessages);
+  renderCodexArtifacts();
+  renderCodexUsage(displayMessages, outputs);
   if (!displayMessages.length) return empty(target, 'NO MESSAGES IN THIS SESSION');
   const lastAssistantByTurn = new Map();
   const lastMessageByTurn = new Map();
@@ -630,8 +834,8 @@ function renderCodexMessages(target, messages = [], outputs = []) {
         <strong>${escapeHtml(message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'You' : message.role || 'message')}</strong>
         <small>${escapeHtml(message.created_at || '')}</small>
       </div>
-      <p>${escapeHtml(codexMessageText(message))}</p>
     `;
+    renderCodexMessageBody(item, codexMessageText(message));
     renderCodexAttachments(item, [
       ...(Array.isArray(message.attachments) ? message.attachments : []),
       ...(Array.isArray(message.output_attachments) ? message.output_attachments : []),
@@ -775,11 +979,13 @@ function appendLiveAssistantMessage(sessionId, text) {
         <strong>Assistant</strong>
         <small>streaming</small>
       </div>
-      <p></p>
+      <div data-live-body="1"></div>
     `;
     messageBox.appendChild(live);
   }
-  live.querySelector('p').textContent = text;
+  const liveBody = live.querySelector('[data-live-body]');
+  liveBody.innerHTML = '';
+  renderCodexMessageBody(liveBody, text);
   messageBox.scrollTop = messageBox.scrollHeight;
   return live;
 }
@@ -801,6 +1007,7 @@ async function streamCodexChat(payload, log) {
       opened = true;
       window.clearTimeout(timeout);
       log.textContent = 'STREAMING...';
+      updateCodexRuntimeStatus(payload.session_id, 'streaming');
       socket.send(JSON.stringify({ type: 'send', ...payload }));
       sentToSocket = true;
     };
@@ -869,6 +1076,8 @@ function renderCodexQueue(sessionId) {
   const queue = codexQueueFor(sessionId);
   const visibleQueue = queue.filter((entry) => entry.status !== 'sending');
   const sendingCount = queue.length - visibleQueue.length;
+  if (queue.some((entry) => entry.status === 'sending')) updateCodexRuntimeStatus(sessionId, 'running');
+  else if (visibleQueue.length) updateCodexRuntimeStatus(sessionId, 'queued');
   target.classList.toggle('hidden', !visibleQueue.length);
   if (!visibleQueue.length) {
     target.innerHTML = '';
@@ -1070,7 +1279,7 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
           <small>${escapeHtml(activeSession?.model || 'gpt-5.3-codex')} / ${escapeHtml(activeSession?.sandbox_mode || 'workspace-write')}</small>
         </div>
         <div class="codex-head-actions">
-          <button class="cut-button danger" type="button" data-codex-stop-run="1" ${activeRuntimeStatus === 'running' ? '' : 'disabled'}>STOP RUN</button>
+          <button class="cut-button danger" type="button" data-codex-stop-run="1" ${['running', 'streaming'].includes(activeRuntimeStatus) ? '' : 'disabled'}>STOP RUN</button>
           <button class="cut-button ghost" type="button" data-codex-restart-runtime="1">RESTART RUNTIME</button>
           <button class="cut-button ghost" type="button" data-codex-continue="1">CONTINUE</button>
           <button class="cut-button ghost" type="button" data-codex-toggle-attachments="1">FILES</button>
@@ -1081,7 +1290,11 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
           <button class="cut-button ghost" type="button" data-codex-refresh-chat="1">REFRESH CHAT</button>
         </div>
       </div>
-      <div id="codexMessageList" class="codex-message-list"></div>
+      <div id="codexSessionUsage" class="codex-session-usage" aria-label="Session usage summary"></div>
+      <div class="codex-chat-workspace">
+        <div id="codexMessageList" class="codex-message-list"></div>
+        <aside id="codexArtifactPanel" class="codex-artifact-panel" aria-label="Chat artifacts"></aside>
+      </div>
       <section id="codexAttachmentManager" class="codex-attachment-manager ${codexAttachmentManagerOpen ? '' : 'hidden'}">
         <div class="codex-files-head">
           <strong>SESSION FILES</strong>
@@ -1094,6 +1307,7 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
         <div id="codexAttachmentItems"></div>
       </section>
       <section id="codexChatQueue" class="codex-chat-queue hidden" aria-label="Pending chat messages"></section>
+      <section id="codexContextPreview" class="codex-context-preview hidden" aria-label="Resolved project context"></section>
       <form id="codexChatForm" class="codex-chat-form">
         <textarea name="content" placeholder="Tulis pesan atau paste file / image untuk Codex..."></textarea>
         <select name="agentId" aria-label="AI Agent">
@@ -1119,6 +1333,10 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
       <pre id="codexChatLog"></pre>
     </section>
   `;
+  codexArtifacts = [];
+  activeCodexArtifactId = '';
+  renderCodexArtifacts();
+  renderCodexUsage([], []);
 
   const list = document.getElementById('codexSessionList');
   const filters = document.createElement('div');
@@ -1203,6 +1421,27 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
     });
     updateAttachmentLabel();
   };
+  const scheduleContextPreview = () => {
+    window.clearTimeout(codexContextPreviewTimer);
+    const content = textarea.value;
+    const codes = Array.from(content.matchAll(/\[\[([a-z0-9][a-z0-9_-]{0,63})\]\]/gi));
+    if (!codes.length) {
+      updateCodexContextPreview([]);
+      return;
+    }
+    updateCodexContextPreview([], true);
+    codexContextPreviewTimer = window.setTimeout(async () => {
+      try {
+        const result = await api('/api/project-context/resolve', {
+          method: 'POST',
+          body: JSON.stringify({ content, preview: true })
+        });
+        updateCodexContextPreview(result.contexts || []);
+      } catch {
+        updateCodexContextPreview([]);
+      }
+    }, 350);
+  };
   const saveSessionPreferences = async () => {
     if (!composerSessionId) return;
     const version = ++preferenceSaveVersion;
@@ -1281,10 +1520,14 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
   });
   textarea.addEventListener('paste', (event) => {
     const clipboardFiles = [...(event.clipboardData?.files || [])];
-    if (!clipboardFiles.length) return;
+    if (!clipboardFiles.length) {
+      window.setTimeout(scheduleContextPreview, 0);
+      return;
+    }
     event.preventDefault();
     addAttachments(clipboardFiles);
   });
+  textarea.addEventListener('input', scheduleContextPreview);
   textarea.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -1332,6 +1575,7 @@ function renderCodexChatShell(sessions = [], runtime = null, agents = [], boundA
       delete payload.agentId;
       setFormBusy(form, true, 'QUEUEING...');
       form.elements.content.value = '';
+      updateCodexContextPreview([]);
       fileInput.value = '';
       pendingAttachments = [];
       updateAttachmentLabel();
@@ -2343,6 +2587,59 @@ els.codexNewSessionBtn.addEventListener('click', async () => {
 });
 
 document.addEventListener('click', async (e) => {
+  const copyCodeBtn = e.target.closest('button[data-copy-code]');
+  if (copyCodeBtn) {
+    const block = copyCodeBtn.closest('.codex-code-block');
+    const code = block?.querySelector('code')?.textContent || '';
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      const original = copyCodeBtn.textContent;
+      copyCodeBtn.textContent = 'COPIED';
+      window.setTimeout(() => { copyCodeBtn.textContent = original; }, 900);
+    } catch {
+      window.prompt('Copy code', code);
+    }
+    return;
+  }
+
+  const previewCodeBtn = e.target.closest('button[data-preview-code]');
+  if (previewCodeBtn) {
+    const block = previewCodeBtn.closest('.codex-code-block');
+    previewCodexHtml(block?.querySelector('code')?.textContent || '');
+    return;
+  }
+
+  const openArtifactBtn = e.target.closest('button[data-open-artifact]');
+  if (openArtifactBtn) {
+    activeCodexArtifactId = openArtifactBtn.dataset.openArtifact;
+    renderCodexArtifacts();
+    document.getElementById('codexArtifactPanel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    return;
+  }
+
+  const copyArtifactBtn = e.target.closest('button[data-copy-artifact]');
+  if (copyArtifactBtn) {
+    const artifact = codexArtifacts.find((item) => item.id === activeCodexArtifactId);
+    if (!artifact) return;
+    try {
+      await navigator.clipboard.writeText(artifact.code);
+      const original = copyArtifactBtn.textContent;
+      copyArtifactBtn.textContent = 'COPIED';
+      window.setTimeout(() => { copyArtifactBtn.textContent = original; }, 900);
+    } catch {
+      window.prompt('Copy artifact', artifact.code);
+    }
+    return;
+  }
+
+  const previewArtifactBtn = e.target.closest('button[data-preview-artifact]');
+  if (previewArtifactBtn) {
+    const artifact = codexArtifacts.find((item) => item.id === activeCodexArtifactId);
+    if (artifact) previewCodexHtml(artifact.code, artifact.title);
+    return;
+  }
+
   const removeQueueBtn = e.target.closest('button[data-remove-codex-queue]');
   if (removeQueueBtn) {
     const queue = codexQueueFor(activeCodexSessionId);

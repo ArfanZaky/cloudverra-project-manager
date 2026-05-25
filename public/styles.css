@@ -1129,6 +1129,14 @@ code,
   box-shadow: 8px 8px 0 var(--green);
 }
 
+.codex-session-list .data-card.queued {
+  box-shadow: 8px 8px 0 var(--yellow);
+}
+
+.codex-session-list .data-card.failed {
+  box-shadow: 8px 8px 0 var(--red);
+}
+
 .codex-session-list .data-card.idle {
   box-shadow: 8px 8px 0 var(--yellow);
 }
@@ -1141,6 +1149,16 @@ code,
 .codex-session-list .data-card.idle .badge {
   color: var(--black);
   background: var(--yellow);
+}
+
+.codex-session-list .data-card.queued .badge {
+  color: var(--black);
+  background: var(--yellow);
+}
+
+.codex-session-list .data-card.failed .badge {
+  color: var(--white);
+  background: var(--red);
 }
 
 .codex-chat-main {
@@ -1209,6 +1227,16 @@ code,
   background: var(--yellow);
 }
 
+.codex-runtime-pill.queued {
+  color: var(--black);
+  background: var(--yellow);
+}
+
+.codex-runtime-pill.failed {
+  color: var(--white);
+  background: var(--red);
+}
+
 .codex-chat-head small {
   margin-top: 6px;
   color: var(--muted);
@@ -1247,6 +1275,43 @@ code,
   max-height: 58vh;
   overflow: auto;
   padding: 4px 8px 4px 0;
+}
+
+.codex-session-usage {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.codex-session-usage div {
+  padding: 9px 10px;
+  color: var(--black);
+  background: var(--white);
+  border: 3px solid var(--black);
+  box-shadow: 4px 4px 0 var(--yellow);
+}
+
+.codex-session-usage span,
+.codex-session-usage small {
+  display: block;
+  font-family: "Trebuchet MS", sans-serif;
+  font-size: 0.72rem;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+
+.codex-session-usage strong {
+  display: block;
+  color: var(--red);
+  font-size: 1.45rem;
+  line-height: 1;
+}
+
+.codex-chat-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
+  gap: 12px;
+  align-items: start;
 }
 
 .codex-message {
@@ -1301,7 +1366,8 @@ code,
 }
 
 .codex-message-head small,
-.codex-message p {
+.codex-message p,
+.codex-code-block pre {
   font-family: "Trebuchet MS", sans-serif;
 }
 
@@ -1310,6 +1376,216 @@ code,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.4;
+}
+
+.codex-message-body {
+  display: grid;
+  gap: 10px;
+}
+
+.codex-code-block {
+  overflow: hidden;
+  background: var(--black);
+  border: 4px solid var(--red);
+  box-shadow: 6px 6px 0 var(--yellow);
+}
+
+.codex-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--yellow);
+  border-bottom: 3px solid var(--red);
+}
+
+.codex-code-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.codex-code-lang,
+.codex-code-copy {
+  min-height: 0;
+  padding: 5px 10px;
+  font-size: 0.8rem;
+  font-weight: 900;
+  border: 3px solid var(--black);
+  cursor: pointer;
+}
+
+.codex-code-lang {
+  color: var(--yellow);
+  background: var(--black);
+}
+
+.codex-code-copy {
+  color: var(--white);
+  background: var(--red);
+}
+
+.codex-code-block pre {
+  max-height: 420px;
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  color: #f8f1d7;
+  background: #111;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.codex-code-block code {
+  display: block;
+  color: inherit;
+  background: transparent;
+  font-family: "Courier New", monospace;
+}
+
+.codex-artifact-panel {
+  position: sticky;
+  top: 14px;
+  display: grid;
+  gap: 10px;
+  max-height: 58vh;
+  overflow: auto;
+  padding: 10px;
+  color: var(--white);
+  background: var(--black);
+  border: 4px solid var(--red);
+  box-shadow: 7px 7px 0 var(--yellow);
+}
+
+.codex-artifact-empty {
+  color: var(--yellow);
+}
+
+.codex-artifact-empty p {
+  margin: 8px 0 0;
+  color: var(--white);
+}
+
+.codex-artifact-head,
+.codex-artifact-title {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+}
+
+.codex-artifact-head strong,
+.codex-artifact-title strong {
+  color: var(--yellow);
+}
+
+.codex-artifact-head span,
+.codex-artifact-title small {
+  color: var(--black);
+  background: var(--yellow);
+  padding: 4px 7px;
+  font-size: 0.72rem;
+  font-weight: 900;
+}
+
+.codex-artifact-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.codex-artifact-tabs button {
+  min-height: 0;
+  padding: 6px 9px;
+  color: var(--white);
+  background: var(--red);
+  border: 3px solid var(--white);
+  font-size: 0.72rem;
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.codex-artifact-tabs button.active {
+  color: var(--black);
+  background: var(--yellow);
+}
+
+.codex-artifact-view {
+  display: grid;
+  gap: 9px;
+}
+
+.codex-artifact-view pre {
+  max-height: 260px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  color: #f8f1d7;
+  background: #111;
+  border: 3px solid var(--white);
+  font-family: "Courier New", monospace;
+  font-size: 0.78rem;
+  white-space: pre;
+}
+
+.codex-html-preview {
+  width: 100%;
+  min-height: 220px;
+  background: var(--white);
+  border: 3px solid var(--yellow);
+}
+
+.codex-html-preview.large {
+  min-height: 70vh;
+  border: 4px solid var(--black);
+}
+
+.codex-preview-modal {
+  min-height: 72vh;
+}
+
+.codex-context-preview {
+  padding: 12px;
+  color: var(--white);
+  background: var(--black);
+  border: 4px solid var(--yellow);
+  box-shadow: 7px 7px 0 var(--red);
+}
+
+.codex-context-preview.hidden {
+  display: none;
+}
+
+.codex-context-preview strong {
+  color: var(--yellow);
+}
+
+.codex-context-preview p {
+  margin: 6px 0 0;
+}
+
+.codex-context-grid {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.codex-context-grid article {
+  padding: 9px;
+  color: var(--black);
+  background: var(--paper);
+  border: 3px solid var(--red);
+}
+
+.codex-context-grid span,
+.codex-context-grid small {
+  display: block;
+  overflow-wrap: anywhere;
+  font-family: "Trebuchet MS", sans-serif;
+  font-weight: 900;
 }
 
 .codex-attachment-manager {
@@ -1983,8 +2259,15 @@ code,
   }
 
   .codex-chat-layout,
-  .codex-chat-form {
+  .codex-chat-form,
+  .codex-chat-workspace,
+  .codex-session-usage {
     grid-template-columns: 1fr;
+  }
+
+  .codex-artifact-panel {
+    position: static;
+    max-height: none;
   }
 
   .codex-queue-item {

@@ -1962,7 +1962,7 @@ async function handleApi(req, res, pathname) {
   if (req.method === 'POST' && pathname === '/api/project-context/resolve') {
     const body = await readBody(req);
     const result = await resolveProjectContextMessage(body.content);
-    if (result.contexts.length) {
+    if (result.contexts.length && !body.preview) {
       await logActivity(user, 'codex.context.resolve', result.contexts.map((item) => `[[${item.code}]]`).join(', '), 'Project context injected into chat');
     }
     return sendJson(res, 200, result);
