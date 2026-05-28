@@ -79,17 +79,44 @@ async function shellOutput(command, timeout = 15000) {
   return stdout || '';
 }
 
-async function sendDiscordAlert(title, detail, level = 'warning') {
+function healthAlertKey(issue) {
+  return crypto.createHash('sha1').update(`${issue.level}:${issue.title}`).digest('hex');
+}
+
+async function sendDiscordAlert(title, detail, level = 'warning', alertKey = '') {
   if (!DISCORD_WEBHOOK_URL) return { sent: false, reason: 'webhook-not-configured' };
-  const alertKey = crypto.createHash('sha1').update(`${level}:${title}:${detail}`).digest('hex');
-  const recent = await sqlite(`
+  const key = alertKey || crypto.createHash('sha1').update(`${level}:${title}`).digest('hex');
+  const active = await sqlite(`
     SELECT alert_key FROM alert_events
-    WHERE alert_key = ${sqlValue(alertKey)}
-      AND datetime(last_sent_at) > datetime('now', '-30 minutes')
+    WHERE (alert_key = ${sqlValue(key)}
+       OR (level = ${sqlValue(level)} AND title = ${sqlValue(title)}))
+      AND resolved_at IS NULL
+    ORDER BY CASE WHEN alert_key = ${sqlValue(key)} THEN 0 ELSE 1 END, resolved_at IS NULL DESC, last_sent_at DESC
     LIMIT 1;
   `, true);
-  if (recent.length) return { sent: false, reason: 'deduped' };
-  await fetch(DISCORD_WEBHOOK_URL, {
+  if (active.length) {
+    const activeKey = active[0].alert_key;
+    await sqlite(`
+      UPDATE alert_events
+      SET
+        level = ${sqlValue(level)},
+        title = ${sqlValue(title)},
+        detail = ${sqlValue(detail)},
+        last_seen_at = CURRENT_TIMESTAMP,
+        suppressed_count = COALESCE(suppressed_count, 0) + 1,
+        resolved_at = NULL
+      WHERE alert_key = ${sqlValue(activeKey)};
+      UPDATE alert_events
+      SET
+        last_seen_at = CURRENT_TIMESTAMP,
+        resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP)
+      WHERE alert_key <> ${sqlValue(activeKey)}
+        AND level = ${sqlValue(level)}
+        AND title = ${sqlValue(title)};
+    `);
+    return { sent: false, reason: 'already-active' };
+  }
+  const response = await fetch(DISCORD_WEBHOOK_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -102,14 +129,23 @@ async function sendDiscordAlert(title, detail, level = 'warning') {
       }]
     })
   }).catch(() => null);
+  if (!response?.ok) return { sent: false, reason: `webhook-failed-${response?.status || 'network'}` };
   await sqlite(`
-    INSERT INTO alert_events (alert_key, level, title, detail, last_sent_at)
-    VALUES (${sqlValue(alertKey)}, ${sqlValue(level)}, ${sqlValue(title)}, ${sqlValue(detail)}, CURRENT_TIMESTAMP)
+    INSERT INTO alert_events (alert_key, level, title, detail, last_sent_at, last_seen_at, suppressed_count, resolved_at)
+    VALUES (${sqlValue(key)}, ${sqlValue(level)}, ${sqlValue(title)}, ${sqlValue(detail)}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, NULL)
     ON CONFLICT(alert_key) DO UPDATE SET
       level = excluded.level,
       title = excluded.title,
       detail = excluded.detail,
-      last_sent_at = CURRENT_TIMESTAMP;
+      last_sent_at = CURRENT_TIMESTAMP,
+      last_seen_at = CURRENT_TIMESTAMP,
+      suppressed_count = 0,
+      resolved_at = NULL;
+    UPDATE alert_events
+    SET resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP)
+    WHERE alert_key <> ${sqlValue(key)}
+      AND level = ${sqlValue(level)}
+      AND title = ${sqlValue(title)};
   `);
   return { sent: true };
 }
@@ -241,6 +277,9 @@ async function initDb() {
       title TEXT NOT NULL,
       detail TEXT NOT NULL DEFAULT '',
       last_sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      suppressed_count INTEGER NOT NULL DEFAULT 0,
+      resolved_at TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS project_deploy_history (
@@ -258,6 +297,18 @@ async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_project_deploy_history_container
       ON project_deploy_history (container_name, created_at DESC);
   `);
+
+  const alertColumns = await sqlite('PRAGMA table_info(alert_events);', true);
+  if (!alertColumns.some((column) => column.name === 'resolved_at')) {
+    await sqlite('ALTER TABLE alert_events ADD COLUMN resolved_at TEXT;');
+  }
+  if (!alertColumns.some((column) => column.name === 'last_seen_at')) {
+    await sqlite('ALTER TABLE alert_events ADD COLUMN last_seen_at TEXT;');
+    await sqlite('UPDATE alert_events SET last_seen_at = COALESCE(last_seen_at, last_sent_at, CURRENT_TIMESTAMP);');
+  }
+  if (!alertColumns.some((column) => column.name === 'suppressed_count')) {
+    await sqlite('ALTER TABLE alert_events ADD COLUMN suppressed_count INTEGER NOT NULL DEFAULT 0;');
+  }
 
   const existing = await sqlite('SELECT COUNT(*) AS count FROM users;', true);
   if (!existing[0] || existing[0].count === 0) {
@@ -544,12 +595,24 @@ async function listContainers() {
     .map((line) => JSON.parse(line))
     .filter((c) => !INFRA_CONTAINERS.has(c.Names));
 
-  const inspectRows = containers.length
-    ? JSON.parse(await docker(['inspect', ...containers.map((container) => container.ID)]))
-    : [];
+  let inspectRows = [];
+  if (containers.length) {
+    try {
+      inspectRows = JSON.parse(await docker(['inspect', ...containers.map((container) => container.ID)]));
+    } catch {
+      inspectRows = (await Promise.all(containers.map(async (container) => {
+        try {
+          return JSON.parse(await docker(['inspect', container.ID]))[0];
+        } catch {
+          return null;
+        }
+      }))).filter(Boolean);
+    }
+  }
   const inspectById = new Map(inspectRows.map((row) => [String(row.Id).slice(0, 12), row]));
 
-  return Promise.all(containers.map(async (c) => {
+  const existingContainers = containers.filter((c) => inspectById.has(c.ID));
+  return Promise.all(existingContainers.map(async (c) => {
     const inspect = inspectById.get(c.ID);
     const networkMode = inspect?.HostConfig?.NetworkMode || '';
     const labels = inspect?.Config?.Labels || {};
@@ -825,11 +888,11 @@ async function checkNonDockerProject(project) {
   if (!target) {
     await sqlite(`
       UPDATE non_docker_projects
-      SET status = 'unknown',
+      SET status = 'unmonitored',
           status_code = NULL,
           response_ms = NULL,
           last_checked_at = CURRENT_TIMESTAMP,
-          last_error = 'No domain or port configured',
+          last_error = '',
           updated_at = CURRENT_TIMESTAMP
       WHERE id = ${project.id};
     `);
@@ -1547,10 +1610,9 @@ async function discoveryReport() {
 }
 
 async function healthMonitor(sendAlerts = false) {
-  const [{ projects: dockerProjects }, nonDockerProjects, rawProxyHosts] = await Promise.all([
+  const [{ projects: dockerProjects }, nonDockerProjects] = await Promise.all([
     listContainersWithDomains(),
-    listNonDockerProjects(),
-    listProxyHosts().catch(() => [])
+    listNonDockerProjects()
   ]);
   const issues = [];
   dockerProjects.filter((project) => !project.dependency).forEach((project) => {
@@ -1559,18 +1621,27 @@ async function healthMonitor(sendAlerts = false) {
   });
   nonDockerProjects.forEach((project) => {
     if (project.status === 'offline') issues.push({ level: 'critical', title: `${project.nameLabel} offline`, detail: project.lastError || `HTTP ${project.statusCode || '-'}` });
-    if (project.status === 'unknown') issues.push({ level: 'warning', title: `${project.nameLabel} unknown`, detail: project.lastError || 'No health target' });
   });
-  const allPorts = new Set([
-    ...dockerProjects.flatMap((project) => project.hostPorts || []),
-    ...nonDockerProjects.flatMap((project) => splitValues(project.ports).map(Number))
-  ]);
-  rawProxyHosts.map(normalizeProxyHost).forEach((host) => {
-    if (!host.sslForced) issues.push({ level: 'warning', title: `SSL not forced: ${host.domains.join(', ')}`, detail: `${host.forwardHost}:${host.forwardPort}` });
-    if (!allPorts.has(Number(host.forwardPort))) issues.push({ level: 'warning', title: `Proxy not mapped: ${host.domains.join(', ')}`, detail: `${host.forwardHost}:${host.forwardPort}` });
+  issues.forEach((issue) => {
+    issue.alertKey = healthAlertKey(issue);
   });
   if (sendAlerts) {
-    for (const issue of issues.slice(0, 20)) await sendDiscordAlert(issue.title, issue.detail, issue.level);
+    const activeKeys = issues.map((issue) => issue.alertKey);
+    if (activeKeys.length) {
+      await sqlite(`
+        UPDATE alert_events
+        SET resolved_at = CURRENT_TIMESTAMP
+        WHERE resolved_at IS NULL
+          AND alert_key NOT IN (${activeKeys.map(sqlValue).join(', ')});
+      `);
+    } else {
+      await sqlite(`
+        UPDATE alert_events
+        SET resolved_at = CURRENT_TIMESTAMP
+        WHERE resolved_at IS NULL;
+      `);
+    }
+    for (const issue of issues.slice(0, 20)) await sendDiscordAlert(issue.title, issue.detail, issue.level, issue.alertKey);
   }
   return { ok: issues.length === 0, issues, checkedAt: new Date().toISOString(), discordConfigured: Boolean(DISCORD_WEBHOOK_URL) };
 }

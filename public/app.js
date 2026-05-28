@@ -32,6 +32,7 @@ let codexAttachmentItems = [];
 let codexArtifacts = [];
 let activeCodexArtifactId = '';
 let codexContextPreviewTimer = null;
+const codexMessageRenderSignatures = new Map();
 const codexChatQueues = new Map();
 const codexQueueDispatching = new Set();
 let codexQueueMonitorTimer = null;
@@ -317,7 +318,8 @@ function renderDockerProjectSummary(projects = []) {
 function renderNonDockerProjectSummary(projects = []) {
   const online = projects.filter((project) => project.status === 'online').length;
   const offline = projects.filter((project) => project.status === 'offline').length;
-  const unknown = projects.filter((project) => !['online', 'offline'].includes(project.status)).length;
+  const unmonitored = projects.filter((project) => project.status === 'unmonitored').length;
+  const unknown = projects.filter((project) => !['online', 'offline', 'unmonitored'].includes(project.status)).length;
   const statusCodes = projects.reduce((acc, project) => {
     const key = project.statusCode ? String(project.statusCode) : 'No Code';
     acc[key] = (acc[key] || 0) + 1;
@@ -328,7 +330,8 @@ function renderNonDockerProjectSummary(projects = []) {
     summaryMiniCard('Non-Docker Projects', String(projects.length), 'manual project list', 'total'),
     summaryMiniCard('Online', String(online), 'status health online', 'running'),
     summaryMiniCard('Offline', String(offline), 'status health offline', 'stopped'),
-    summaryMiniCard('Unknown', String(unknown), 'no domain/port or not checked', 'unknown')
+    summaryMiniCard('Unmonitored', String(unmonitored), 'no domain/port, skipped health', 'unknown'),
+    summaryMiniCard('Unknown', String(unknown), 'not checked or unexpected state', 'unknown')
   );
   Object.entries(statusCodes)
     .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
@@ -381,7 +384,7 @@ function renderHealthMonitor(data = {}) {
   const issues = data.issues || [];
   els.healthMonitor.append(
     summaryMiniCard('Monitor Status', data.ok ? 'OK' : `${issues.length} ISSUES`, data.checkedAt || '-', data.ok ? 'running' : 'stopped'),
-    summaryMiniCard('Discord Alerts', data.discordConfigured ? 'ON' : 'OFF', 'dedupe 30 minutes', data.discordConfigured ? 'running' : 'unknown')
+    summaryMiniCard('Discord Alerts', data.discordConfigured ? 'ON' : 'OFF', 'once per incident', data.discordConfigured ? 'running' : 'unknown')
   );
   issues.slice(0, 6).forEach((issue) => {
     els.healthMonitor.appendChild(summaryMiniCard(issue.title, issue.level, issue.detail || '-', issue.level === 'critical' ? 'stopped' : 'unknown'));
@@ -876,7 +879,28 @@ function updateCodexContextPreview(contexts = [], loading = false) {
   `;
 }
 
-function renderCodexMessages(target, messages = [], outputs = []) {
+function codexMessagesSignature(messages = [], outputs = []) {
+  const messagePart = messages.map((message) => [
+    message.id || '',
+    message.sequence_no || '',
+    message.role || '',
+    message.turn_id || '',
+    message.created_at || '',
+    codexMessageText(message),
+    JSON.stringify(message.attachments || []),
+    JSON.stringify(message.output_attachments || [])
+  ].join('|')).join('~');
+  const outputPart = outputs.map((output) => [
+    output.url || '',
+    output.name || '',
+    output.mime_type || '',
+    output.size_bytes || '',
+    output.turn_id || ''
+  ].join('|')).join('~');
+  return `${messagePart}::${outputPart}`;
+}
+
+function renderCodexMessages(target, messages = [], outputs = [], options = {}) {
   target.innerHTML = '';
   const imageOutputs = outputs.filter((output) => String(output.mime_type || '').startsWith('image/'));
   const outputByTurn = imageOutputs.reduce((acc, output) => {
@@ -940,9 +964,11 @@ function renderCodexMessages(target, messages = [], outputs = []) {
       target.appendChild(outputItem);
     }
   });
-  requestAnimationFrame(() => {
-    target.scrollTop = target.scrollHeight;
-  });
+  if (options.stickToBottom !== false) {
+    requestAnimationFrame(() => {
+      target.scrollTop = target.scrollHeight;
+    });
+  }
 }
 
 function renderCodexOutputs(target, outputs = []) {
@@ -996,13 +1022,25 @@ async function loadCodexSessionMessages(sessionId) {
   if (sessionId !== activeCodexSessionId) return;
   const messageBox = document.getElementById('codexMessageList');
   if (!messageBox) return;
-  empty(messageBox, 'LOADING SESSION MESSAGES');
+  const hadMessages = messageBox.children.length > 0 && !messageBox.querySelector('.empty');
+  if (!hadMessages) empty(messageBox, 'LOADING SESSION MESSAGES');
   const [data, outputData] = await Promise.all([
     codexApi(`/coding/messages?session_id=${encodeURIComponent(sessionId)}&limit=80`),
     codexApi(`/coding/output-files?session_id=${encodeURIComponent(sessionId)}`).catch(() => ({ files: [] }))
   ]);
-  renderCodexMessages(messageBox, data.messages || [], outputData.files || outputData.output_files || []);
-  renderCodexAttachmentManager(data.messages || [], outputData.files || outputData.output_files || []);
+  const messages = data.messages || [];
+  const outputs = outputData.files || outputData.output_files || [];
+  const signature = codexMessagesSignature(messages, outputs);
+  const previousSignature = codexMessageRenderSignatures.get(sessionId);
+  if (signature === previousSignature && hadMessages) {
+    renderCodexUsage(messages.map(normalizeCodexDisplayMessage).filter(Boolean), outputs);
+    return;
+  }
+  const distanceFromBottom = messageBox.scrollHeight - messageBox.scrollTop - messageBox.clientHeight;
+  const stickToBottom = !hadMessages || distanceFromBottom < 120;
+  codexMessageRenderSignatures.set(sessionId, signature);
+  renderCodexMessages(messageBox, messages, outputs, { stickToBottom });
+  renderCodexAttachmentManager(messages, outputs);
 }
 
 async function waitCodexChatJob(jobId, sessionId, log) {
