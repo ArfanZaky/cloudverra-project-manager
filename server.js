@@ -85,6 +85,8 @@ function healthAlertKey(issue) {
 
 async function sendDiscordAlert(title, detail, level = 'warning', alertKey = '') {
   if (!DISCORD_WEBHOOK_URL) return { sent: false, reason: 'webhook-not-configured' };
+  // ponytail: hardcoded /terraria/i suppression; add configurable ignore list when more services need muting
+  if (/terraria/i.test(`${title} ${detail}`)) return { sent: false, reason: 'ignored' };
   const key = alertKey || crypto.createHash('sha1').update(`${level}:${title}`).digest('hex');
   const active = await sqlite(`
     SELECT alert_key FROM alert_events
@@ -1626,7 +1628,7 @@ async function healthMonitor(sendAlerts = false) {
     issue.alertKey = healthAlertKey(issue);
   });
   if (sendAlerts) {
-    const activeKeys = issues.map((issue) => issue.alertKey);
+    const activeKeys = issues.filter((issue) => !/terraria/i.test(`${issue.title} ${issue.detail}`)).map((issue) => issue.alertKey);
     if (activeKeys.length) {
       await sqlite(`
         UPDATE alert_events
@@ -1641,7 +1643,10 @@ async function healthMonitor(sendAlerts = false) {
         WHERE resolved_at IS NULL;
       `);
     }
-    for (const issue of issues.slice(0, 20)) await sendDiscordAlert(issue.title, issue.detail, issue.level, issue.alertKey);
+    for (const issue of issues.slice(0, 20)) {
+      if (/terraria/i.test(`${issue.title} ${issue.detail}`)) continue;
+      await sendDiscordAlert(issue.title, issue.detail, issue.level, issue.alertKey);
+    }
   }
   return { ok: issues.length === 0, issues, checkedAt: new Date().toISOString(), discordConfigured: Boolean(DISCORD_WEBHOOK_URL) };
 }
