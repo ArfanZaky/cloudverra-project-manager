@@ -1,8 +1,6 @@
-<svg width="180" height="180" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="14" y="24" width="138" height="112" transform="skewX(-10)" fill="#F7F1E8" stroke="#070707" stroke-width="10"/>
-  <path d="M42 57H92C112 57 123 67 120 84C117 101 103 111 83 111H63L58 137H31L42 57Z" fill="#E60012" stroke="#070707" stroke-width="8" stroke-linejoin="round"/>
-  <path d="M68 80H88C94 80 97 83 96 88C95 93 91 96 84 96H65L68 80Z" fill="#F7F1E8" stroke="#070707" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M116 56H145L132 137H107L112 105L96 137H77L70 105L65 137H41L54 56H83L90 92L116 56Z" fill="#FFD400" stroke="#070707" stroke-width="8" stroke-linejoin="round"/>
-  <path d="M25 144H141" stroke="#E60012" stroke-width="12"/>
-  <path d="M39 160H158" stroke="#070707" stroke-width="10"/>
+<svg width="180" height="180" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cloudverra Project Manager">
+  <rect width="180" height="180" rx="42" fill="#2563EB"/>
+  <path d="M52 96C52 75.5655 68.5655 59 89 59H104C119.464 59 132 71.536 132 87C132 102.464 119.464 115 104 115H80" stroke="white" stroke-width="14" stroke-linecap="round"/>
+  <path d="M51 85L74 120L97 85" stroke="white" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="128" cy="52" r="12" fill="#93C5FD"/>
 </svg>
